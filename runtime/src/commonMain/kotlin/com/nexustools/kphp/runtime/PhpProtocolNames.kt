@@ -1,0 +1,72 @@
+package com.nexustools.kphp.runtime
+
+/**
+ * Pre-lowercased canonical protocol names for built-in PHP interfaces, classes,
+ * magic methods, and runtime keywords to avoid runtime case-folding on static paths.
+ */
+object PhpProtocolNames {
+    const val ARRAY_ACCESS: String = "arrayaccess"
+    const val ITERATOR: String = "iterator"
+    const val ITERATOR_AGGREGATE: String = "iteratoraggregate"
+    const val TRAVERSABLE: String = "traversable"
+    const val THROWABLE: String = "throwable"
+    const val SPL_HEAP: String = "splheap"
+    const val SPL_PRIORITY_QUEUE: String = "splpriorityqueue"
+    const val COUNTABLE: String = "countable"
+    const val STRINGABLE: String = "stringable"
+    const val JSON_SERIALIZABLE: String = "jsonserializable"
+    const val SERIALIZABLE: String = "serializable"
+    const val UNIT_ENUM: String = "unitenum"
+    const val BACKED_ENUM: String = "backedenum"
+    const val DATE_TIME_INTERFACE: String = "datetimeinterface"
+
+    const val CLOSURE: String = "closure"
+    const val GENERATOR: String = "generator"
+    const val FIBER: String = "fiber"
+    const val STD_CLASS: String = "stdclass"
+    const val EXCEPTION: String = "exception"
+    const val ERROR: String = "error"
+    const val ARITHMETIC_ERROR: String = "arithmeticerror"
+    const val REFLECTION_ENUM: String = "reflectionenum"
+
+    const val CONSTRUCT: String = "__construct"
+    const val DESTRUCT: String = "__destruct"
+    const val GET: String = "__get"
+    const val SET: String = "__set"
+    const val ISSET: String = "__isset"
+    const val UNSET: String = "__unset"
+    const val CALL: String = "__call"
+    const val CALL_STATIC: String = "__callstatic"
+    const val TO_STRING: String = "__tostring"
+    const val INVOKE: String = "__invoke"
+    const val CLONE: String = "__clone"
+    const val SLEEP: String = "__sleep"
+    const val WAKEUP: String = "__wakeup"
+    const val SERIALIZE: String = "__serialize"
+    const val UNSERIALIZE: String = "__unserialize"
+    const val DEBUG_INFO: String = "__debuginfo"
+
+    const val CLASS: String = "class"
+    const val SELF: String = "self"
+    const val STATIC: String = "static"
+    const val PARENT: String = "parent"
+
+    const val OFFSET_GET: String = "offsetget"
+    const val OFFSET_SET: String = "offsetset"
+    const val OFFSET_EXISTS: String = "offsetexists"
+    const val OFFSET_UNSET: String = "offsetunset"
+    const val GET_ITERATOR: String = "getiterator"
+    const val REWIND: String = "rewind"
+    const val VALID: String = "valid"
+    const val KEY: String = "key"
+    const val CURRENT: String = "current"
+    const val NEXT: String = "next"
+    const val CASES: String = "cases"
+    const val FROM: String = "from"
+    const val TRY_FROM: String = "tryfrom"
+
+    const val DEBUG_BACKTRACE: String = "debug_backtrace"
+    const val DEBUG_PRINT_BACKTRACE: String = "debug_print_backtrace"
+    const val ERROR_REPORTING: String = "error_reporting"
+    const val DISPLAY_ERRORS: String = "display_errors"
+}

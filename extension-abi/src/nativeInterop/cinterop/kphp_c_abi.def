@@ -1,0 +1,3 @@
+headers = kphp_extension_abi.h
+package = com.nexustools.kphp.abi.cinterop
+compilerOpts = -Iextension-abi/src/nativeMain/resources/include -Isrc/nativeMain/resources/include

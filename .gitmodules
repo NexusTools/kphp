@@ -1,0 +1,6 @@
+[submodule "lib/jitdynamo"]
+	path = lib/jitdynamo
+	url = https://github.com/NexusTools/jitdynamo.git
+[submodule "lib/knode"]
+	path = lib/knode
+	url = https://github.com/NexusTools/knode.git
