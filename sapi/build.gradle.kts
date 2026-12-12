@@ -18,7 +18,6 @@ kotlin {
     linuxX64()
     linuxArm64()
     macosArm64()
-    macosX64()
 
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate()
@@ -41,8 +40,10 @@ kotlin {
             api("com.nexustools.knode.modules:zlib:0.1.0-SNAPSHOT")
             api("com.nexustools.knode.modules:readline:0.1.0-SNAPSHOT")
         }
-        commonTest.dependencies {
-            implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+            }
         }
     }
 }

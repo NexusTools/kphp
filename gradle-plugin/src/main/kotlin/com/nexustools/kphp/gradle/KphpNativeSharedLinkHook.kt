@@ -65,7 +65,7 @@ class KphpNativeSharedLinkHook {
                 }
 
                 binary.disableNativeCache(
-                    DisableCacheInKotlinVersion.`2_4_20`,
+                    DisableCacheInKotlinVersion.`2_5_0`,
                     "KPHP links kphp and 12 kphp-ext-* klibs as desktop native shared libraries",
                     null
                 )
@@ -105,8 +105,8 @@ class KphpNativeSharedLinkHook {
                     if (taskExtras.has(EXTRA_TASK_CONFIGURED)) return@configure
                     taskExtras.set(EXTRA_TASK_CONFIGURED, true)
 
-                    val konanHomeProvider = readKonanHomeProvider(linkTask)
-                    val konanDataDirProvider = readKonanDataDirProvider(linkTask)
+                    val konanHomeProvider = readKonanHomeProvider(linkTask, resolvedKonanHomeProvider)
+                    val konanDataDirProvider = readKonanDataDirProvider(linkTask, resolvedKonanDataDirProvider)
 
                     linkTask.dependsOn(sharedLibsTask)
                     linkTask.inputs.files(sharedLibsDirProvider)
@@ -259,12 +259,52 @@ class KphpNativeSharedLinkHook {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun readKonanHomeProvider(linkTask: KotlinNativeLink): Provider<String> =
-        linkTask.javaClass.getMethod("getKonanHome").invoke(linkTask) as Provider<String>
+    private fun readKonanHomeProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
+        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
+            it.name == "getKonanHome" && it.parameterCount == 0
+        }
+        if (legacyMethod != null) {
+            return (legacyMethod.invoke(linkTask) as Provider<String>).orElse(fallback)
+        }
+        val npMethod = linkTask.javaClass.methods.firstOrNull {
+            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
+        }
+        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
+        return if (npProvider != null) {
+            npProvider.flatMap { np ->
+                val bundleMethod = np.javaClass.methods.firstOrNull {
+                    it.parameterCount == 0 && (it.name == "getBundleDirectory" || it.name.startsWith("getBundleDirectory\$"))
+                }
+                (bundleMethod?.invoke(np) as? Provider<String>) ?: fallback
+            }.orElse(fallback)
+        } else {
+            fallback
+        }
+    }
 
-    private fun readKonanDataDirProvider(linkTask: KotlinNativeLink): Provider<String> {
-        val raw = linkTask.javaClass.getMethod("getKonanDataDir").invoke(linkTask) as Provider<*>
-        return raw.map { it.toString() }.orElse("")
+    @Suppress("UNCHECKED_CAST")
+    private fun readKonanDataDirProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
+        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
+            it.name == "getKonanDataDir" && it.parameterCount == 0
+        }
+        if (legacyMethod != null) {
+            val raw = legacyMethod.invoke(linkTask) as Provider<*>
+            return raw.map { it.toString() }.orElse(fallback)
+        }
+        val npMethod = linkTask.javaClass.methods.firstOrNull {
+            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
+        }
+        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
+        return if (npProvider != null) {
+            npProvider.flatMap { np ->
+                val ddMethod = np.javaClass.methods.firstOrNull {
+                    it.name == "getKonanDataDir" && it.parameterCount == 0
+                }
+                (ddMethod?.invoke(np) as? Provider<*>)?.map { it.toString() } ?: fallback
+            }.orElse(fallback)
+        } else {
+            fallback
+        }
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

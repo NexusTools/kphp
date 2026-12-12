@@ -18,18 +18,20 @@ kotlin {
     }
 }
 
+kotlin.target.compilations.maybeCreate("jest")
+
 dependencies {
     compileOnly(gradleApi())
     api("com.nexustools.knode:gradle-plugin:0.1.0-SNAPSHOT")
     api("com.nexustools.jitdynamo:gradle-plugin:0.1.0-SNAPSHOT")
     implementation("com.nexustools.jitdynamo:ir:0.1.0-SNAPSHOT")
     implementation("com.nexustools.jitdynamo:classwrapper:0.1.0-SNAPSHOT")
-    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20")
+    implementation(libs.kotlin.gradle.plugin)
     implementation(project(":parser"))
     implementation(project(":optimizer"))
     implementation(project(":compiler"))
-    testImplementation(gradleApi())
-    testImplementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+    "jestImplementation"(gradleApi())
+    "jestImplementation"("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
 }
 
 kjest {
@@ -38,6 +40,7 @@ kjest {
 }
 
 gradlePlugin {
+    testSourceSets(sourceSets.getByName("jest"))
     plugins {
         create("kphpPlugin") {
             id = "com.nexustools.kphp"

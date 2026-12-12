@@ -34,7 +34,7 @@ abstract class KphpBuildNativeSharedLibsTask : KNodeBuildNativeSharedLibsTask() 
 
     companion object {
         private val KPHP_SHARED_LIB_REGEX = Regex(
-            "^(lib)?(kphp|knode)([.-][^.]*)?\\.(dylib|so|dll)$",
+            "^(lib)?(klib|kphp|knode)([.-][^.]*)?\\.(dylib|so|dll)$",
             RegexOption.IGNORE_CASE
         )
 

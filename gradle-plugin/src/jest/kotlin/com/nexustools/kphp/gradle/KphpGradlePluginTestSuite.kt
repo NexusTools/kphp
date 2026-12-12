@@ -45,9 +45,19 @@ val kphpGradlePluginTestSuite: JestSuiteNode = jestSuite("KphpGradlePluginTestSu
                 )
             }
 
+            val klibPlan = plans.firstOrNull { it.stem == "klib" }
+            expect(klibPlan != null).toBe(true)
+            expect(klibPlan!!.sharedLibraryFileName).toBe("klib.dll")
+            expect(klibPlan.importLibraryFileName).toBe("klib.dll.a")
+            expect("stdlib" in klibPlan.uniqueNames).toBe(true)
+
             val stems = plans.map { it.stem }
+            expect(stems.indexOf("klib") < stems.indexOf("knode")).toBe(true)
             expect(stems.indexOf("knode") < stems.indexOf("kphp")).toBe(true)
             expect(stems.indexOf("kphp") < stems.indexOf("kphp-ext-json")).toBe(true)
+            expect(KphpBuildNativeSharedLibsTask.isManagedKphpSharedLibraryFileName("klib.dll")).toBe(true)
+            expect(KphpBuildNativeSharedLibsTask.isManagedKphpSharedLibraryFileName("libklib.so")).toBe(true)
+            expect(KphpBuildNativeSharedLibsTask.isManagedKphpSharedLibraryFileName("libklib.dylib")).toBe(true)
         }
 
         it("formats libkphp.so / libkphp-ext-*.so on Linux and libkphp.dylib / libkphp-ext-*.dylib on macOS") {

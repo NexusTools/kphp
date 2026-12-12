@@ -14,7 +14,7 @@ Pure-Kotlin PHP 8.5 engine, two-stage multistate optimizer, `jitdynamo`-backed m
 | `:extensions:<name>` + `:extensions` | Portable + `knode` | 12 modular extension subprojects (`curl`, `gd`, `hash` [`HashIrOptimizationPass`], `json` [`JsonIrOptimizationPass`], `mbstring`, `mysqli`, `openssl`, `pcre` [`PcreIrOptimizationPass`], `pdo`, `session`, `spl`, `xml`) emitting `kphp-ext-<name>.dll`/`.so`/`.dylib` on desktop native and embedding in single JAR/APK/framework elsewhere |
 | `:sapi` | JVM + Desktop Native | `KphpCli` (`php`), `KphpFastCgiServer` (`php-fpm`), `KphpHttpServer`, `KphpCompileCli` (`kphp-compile`) |
 | `:gradle-plugin` | Gradle JVM (`com.nexustools.kphp`) | `KphpGradlePlugin`, `KphpComposerFrontendProvider` (`JitDynamoLibraryFrontendProvider`), `KphpComposerManifest`, `KphpNativeSharedLibraryCatalog`, `KphpBuildNativeSharedLibsTask`, `KphpTranspileTask` |
-| `:tests` | JVM + Desktop Native | KJest unit, stdlib, modular & consumer `.dll`/JVM extension ABI, optimizer, class-wrapper, SAPI, and unmodified WordPress 8-step E2E suites |
+| `:tests` | JVM + Desktop Native | `knode:jest` (`src/commonJest/kotlin`, `src/<target>Jest/kotlin`, `verifyKNodeJestOnlyTests`, `jestCoverageReport -PkjestCoverage=true`) unit, stdlib, modular & consumer `.dll`/JVM extension ABI, optimizer, class-wrapper, SAPI, and unmodified WordPress 8-step E2E suites |
 
 ---
 
