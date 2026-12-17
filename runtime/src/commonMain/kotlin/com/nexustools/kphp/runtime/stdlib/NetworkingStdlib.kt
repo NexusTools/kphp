@@ -3,19 +3,25 @@ package com.nexustools.kphp.runtime.stdlib
 import com.nexustools.knode.model.KNodeDnsLookupOptions
 import com.nexustools.knode.modules.dns.KNodeDns
 import com.nexustools.knode.modules.os.KNodeOs
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpResponse
 import com.nexustools.kphp.runtime.PhpValue
-import com.nexustools.kphp.runtime.runRuntimeSyncBlocking
+import com.nexustools.kphp.runtime.PhpValueError
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP 8.5 networking, DNS, URL parsing/encoding, and HTTP response header stdlib
  * backed by `KNodeOs`, `KNodeDns`, and [PhpResponse].
  */
 object NetworkingStdlib {
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val SCHEME_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
+
     const val PHP_URL_SCHEME: Int = 0
     const val PHP_URL_HOST: Int = 1
     const val PHP_URL_PORT: Int = 2
@@ -36,10 +42,11 @@ object NetworkingStdlib {
             val hostname = (args.getOrNull(0)?.get() ?: PhpValue.PhpNull).toPhpString(ctx)
             if (hostname.isEmpty()) return@PhpFunction PhpValue.PhpString.EMPTY
             val resolved = try {
-                runRuntimeSyncBlocking {
-                    KNodeDns.lookup(hostname, KNodeDnsLookupOptions(family = 4)).await().firstOrNull()?.address
-                }
-            } catch (_: Throwable) {
+                KphpAsyncBridge.awaitPromise(
+                    KNodeDns.lookup(hostname, KNodeDnsLookupOptions(family = 4))
+                ).firstOrNull()?.address
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 null
             }
             PhpValue.PhpString.fromString(resolved ?: hostname)
@@ -48,10 +55,9 @@ object NetworkingStdlib {
             val ip = (args.getOrNull(0)?.get() ?: PhpValue.PhpNull).toPhpString(ctx)
             if (ip.isEmpty()) return@PhpFunction PhpValue.PhpBool.FALSE
             val host = try {
-                runRuntimeSyncBlocking {
-                    KNodeDns.reverse(ip).await().firstOrNull()
-                }
-            } catch (_: Throwable) {
+                KphpAsyncBridge.awaitPromise(KNodeDns.reverse(ip)).firstOrNull()
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 null
             }
             if (host != null) PhpValue.PhpString.fromString(host) else PhpValue.PhpBool.FALSE
@@ -112,6 +118,12 @@ object NetworkingStdlib {
             val replace = args.getOrNull(1)?.get()?.isTruthy() ?: true
             val code = args.getOrNull(2)?.get()?.takeIf { it !is PhpValue.PhpNull }?.toPhpInt()?.toInt()
             if (headerStr.isEmpty()) return@PhpFunction PhpValue.PhpNull
+            for (i in 0 until headerStr.length) {
+                val ch = headerStr[i]
+                if (ch == '\r' || ch == '\n' || ch == '\u0000') {
+                    throw PhpValueError("Header may not contain CR, LF, or NUL bytes")
+                }
+            }
             if (ctx.response.headersSent) {
                 ctx.triggerError("Cannot modify header information - headers already sent", PhpError.E_WARNING)
                 return@PhpFunction PhpValue.PhpNull
@@ -122,7 +134,7 @@ object NetworkingStdlib {
                 val value = headerStr.substring(colon + 1).trim()
                 ctx.response.setHeader(name, value, replace)
             } else if (headerStr.uppercase().startsWith("HTTP/")) {
-                val parts = headerStr.split(Regex("\\s+"))
+                val parts = headerStr.split(WHITESPACE_REGEX)
                 if (parts.size >= 2) {
                     parts[1].toIntOrNull()?.let { ctx.response.statusCode = it }
                 }
@@ -230,7 +242,7 @@ object NetworkingStdlib {
             rest = rest.substring(0, queryIdx)
         }
         var scheme: String? = null
-        val schemeMatch = Regex("^([A-Za-z][A-Za-z0-9+.-]*):").find(rest)
+        val schemeMatch = SCHEME_REGEX.find(rest)
         if (schemeMatch != null) {
             scheme = schemeMatch.groupValues[1]
             rest = rest.substring(schemeMatch.value.length)

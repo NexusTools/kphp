@@ -14,7 +14,20 @@ class PhpIntraFileOptimizer(
     private val config: PhpEngineCompileConfig = PhpEngineCompileConfig.default(),
     private val staticEnv: PhpStaticEnv? = null
 ) {
-    private data class Scope(
+    private enum class ArithOp {
+        ADD,
+        SUB,
+        MUL
+    }
+
+    var isDirty: Boolean = false
+        private set
+
+    fun resetDirty() {
+        isDirty = false
+    }
+
+    internal data class Scope(
         val filePath: String,
         val namespace: String = "",
         val className: String? = null,
@@ -34,10 +47,45 @@ class PhpIntraFileOptimizer(
         )
     }
 
+    internal fun newScope(
+        filePath: String,
+        namespace: String = "",
+        inFunctionScope: Boolean = false
+    ): Scope = Scope(
+        filePath = filePath,
+        namespace = namespace,
+        inFunctionScope = inFunctionScope
+    )
+
+    internal fun optimizeStatementInScope(
+        stmt: PhpStatement,
+        scope: Scope,
+        collector: PhpDeclaredSymbolCollector
+    ): List<PhpStatement> {
+        val optimized = optimizeStatement(stmt, scope, collector)
+        if (optimized.size != 1 || optimized[0] !== stmt) {
+            isDirty = true
+        }
+        return optimized
+    }
+
+    internal fun optimizeExpressionInScope(
+        expr: PhpExpression,
+        scope: Scope,
+        collector: PhpDeclaredSymbolCollector
+    ): PhpExpression = optimizeExpr(expr, scope, collector)
+
+    internal fun evaluateExpressionInScope(
+        expr: PhpExpression,
+        scope: Scope,
+        collector: PhpDeclaredSymbolCollector
+    ): PhpCompileTimeValue? = literalValue(expr, scope, collector)
+
     fun optimize(program: PhpProgram): PhpProgram {
         val collector = PhpDeclaredSymbolCollector.collect(program)
         val rootScope = Scope(filePath = program.filePath)
-        var current = program.copy(statements = optimizeStatementList(program.statements, rootScope, collector))
+        val optStmts = optimizeStatementList(program.statements, rootScope, collector)
+        var current = if (optStmts === program.statements) program else program.copy(statements = optStmts)
         if (config.astPasses.isNotEmpty()) {
             val ctx = PhpOptimizationContext(
                 config = config,
@@ -48,16 +96,18 @@ class PhpIntraFileOptimizer(
             var changed = false
             for (pass in sortedPasses) {
                 val next = pass.optimize(current, ctx)
-                if (next != current) {
+                if (next !== current && next != current) {
                     current = next
                     changed = true
                 }
             }
             if (changed) {
+                isDirty = true
                 val nextCollector = PhpDeclaredSymbolCollector.collect(current)
-                current = current.copy(
-                    statements = optimizeStatementList(current.statements, Scope(filePath = current.filePath), nextCollector)
-                )
+                val reopt = optimizeStatementList(current.statements, Scope(filePath = current.filePath), nextCollector)
+                if (reopt !== current.statements) {
+                    current = current.copy(statements = reopt)
+                }
             }
         }
         return current
@@ -93,24 +143,49 @@ class PhpIntraFileOptimizer(
         scope: Scope,
         collector: PhpDeclaredSymbolCollector
     ): List<PhpStatement> {
-        val out = mutableListOf<PhpStatement>()
+        if (statements.isEmpty()) return statements
+        var out: MutableList<PhpStatement>? = null
         var terminated = false
 
-        for (stmt in statements) {
+        for (i in 0 until statements.size) {
+            val stmt = statements[i]
             if (terminated && !isHoistedOrLabel(stmt)) {
+                isDirty = true
+                if (out == null) {
+                    out = ArrayList<PhpStatement>(statements.size).apply {
+                        for (j in 0 until i) add(statements[j])
+                    }
+                }
                 continue
             }
             val optimized = optimizeStatement(stmt, scope, collector)
-            for (s in optimized) {
-                out.add(s)
-                if (s is PhpReturnStmt || s is PhpThrowStmt || s is PhpBreakStmt || s is PhpContinueStmt) {
+            val unchanged = optimized.size == 1 && optimized[0] === stmt
+            if (!unchanged) {
+                isDirty = true
+                if (out == null) {
+                    out = ArrayList<PhpStatement>(statements.size).apply {
+                        for (j in 0 until i) add(statements[j])
+                    }
+                }
+            }
+            if (out != null) {
+                for (s in optimized) {
+                    out.add(s)
+                    if (s is PhpReturnStmt || s is PhpThrowStmt || s is PhpBreakStmt || s is PhpContinueStmt) {
+                        terminated = true
+                    } else if (s is PhpExpressionStmt && s.expression is PhpThrowExpr) {
+                        terminated = true
+                    }
+                }
+            } else {
+                if (stmt is PhpReturnStmt || stmt is PhpThrowStmt || stmt is PhpBreakStmt || stmt is PhpContinueStmt) {
                     terminated = true
-                } else if (s is PhpExpressionStmt && s.expression is PhpThrowExpr) {
+                } else if (stmt is PhpExpressionStmt && stmt.expression is PhpThrowExpr) {
                     terminated = true
                 }
             }
         }
-        return out
+        return out ?: statements
     }
 
     private fun isHoistedOrLabel(stmt: PhpStatement): Boolean = when (stmt) {
@@ -136,7 +211,7 @@ class PhpIntraFileOptimizer(
                 inFunctionScope = scope.inFunctionScope
             )
             val body = optimizeStatementList(stmt.statements, nsScope, collector)
-            listOf(stmt.copy(statements = body))
+            if (body === stmt.statements) listOf(stmt) else { isDirty = true; listOf(stmt.copy(statements = body)) }
         }
         is PhpUseStmt -> {
             recordUseAliases(stmt, scope)
@@ -144,7 +219,7 @@ class PhpIntraFileOptimizer(
         }
         is PhpBlockStmt -> {
             val body = optimizeStatementList(stmt.statements, scope, collector)
-            listOf(stmt.copy(statements = body))
+            if (body === stmt.statements) listOf(stmt) else { isDirty = true; listOf(stmt.copy(statements = body)) }
         }
         is PhpFunctionDecl -> {
             val fnFqn = qualifyOriginal(scope.namespace, stmt.name)
@@ -249,10 +324,12 @@ class PhpIntraFileOptimizer(
             val cond = optimizeExpr(stmt.condition, scope, collector)
             val condVal = literalValue(cond, scope, collector)
             if (condVal != null && !condVal.isTruthy()) {
+                isDirty = true
                 emptyList()
             } else {
                 val body = optimizeStatementList(stmt.body, scope, collector)
-                listOf(stmt.copy(condition = cond, body = body))
+                if (cond === stmt.condition && body === stmt.body) listOf(stmt)
+                else { isDirty = true; listOf(stmt.copy(condition = cond, body = body)) }
             }
         }
         is PhpDoWhileStmt -> {
@@ -266,6 +343,7 @@ class PhpIntraFileOptimizer(
             val update = stmt.update.map { optimizeExpr(it, scope, collector) }
             val lastCondVal = cond.lastOrNull()?.let { literalValue(it, scope, collector) }
             if (lastCondVal != null && !lastCondVal.isTruthy() && init.isEmpty()) {
+                isDirty = true
                 emptyList()
             } else {
                 val body = optimizeStatementList(stmt.body, scope, collector)
@@ -297,7 +375,7 @@ class PhpIntraFileOptimizer(
         }
         is PhpExpressionStmt -> {
             val optExpr = optimizeExpr(stmt.expression, scope, collector)
-            listOf(stmt.copy(expression = optExpr))
+            if (optExpr === stmt.expression) listOf(stmt) else { isDirty = true; listOf(stmt.copy(expression = optExpr)) }
         }
         is PhpInlineHtmlStmt,
         is PhpGlobalStmt,
@@ -315,6 +393,7 @@ class PhpIntraFileOptimizer(
         val cond = optimizeExpr(stmt.condition, scope, collector)
         val condVal = literalValue(cond, scope, collector)
         if (condVal != null) {
+            isDirty = true
             if (condVal.isTruthy()) {
                 return optimizeStatementList(stmt.thenStatements, scope, collector)
             }
@@ -423,7 +502,10 @@ class PhpIntraFileOptimizer(
         }
         if (!allConst) return listOf(stmt.copy(subject = subject, cases = cases))
         val targetIdx = if (matchedIdx >= 0) matchedIdx else defaultIdx
-        if (targetIdx < 0) return emptyList()
+        if (targetIdx < 0) {
+            isDirty = true
+            return emptyList()
+        }
 
         // Collect statements from targetIdx until an unconditional break/return/throw
         val keptStatements = mutableListOf<PhpStatement>()
@@ -437,17 +519,19 @@ class PhpIntraFileOptimizer(
                 }
                 keptStatements.add(s)
                 if (s is PhpReturnStmt || s is PhpThrowStmt) {
+                    isDirty = true
                     return keptStatements
                 }
             }
             if (hitBreak) {
+                isDirty = true
                 return keptStatements
             }
         }
         return listOf(stmt.copy(subject = subject, cases = cases))
     }
 
-    private fun recordUseAliases(stmt: PhpUseStmt, scope: Scope) {
+    internal fun recordUseAliases(stmt: PhpUseStmt, scope: Scope) {
         val prefix = stmt.prefix?.removePrefix("\\")
         for (aliasNode in stmt.aliases) {
             val fullName = if (prefix != null) "$prefix\\${aliasNode.name}" else aliasNode.name.removePrefix("\\")
@@ -466,10 +550,15 @@ class PhpIntraFileOptimizer(
         collector: PhpDeclaredSymbolCollector
     ): PhpExpression = when (expr) {
         is PhpNullLit, is PhpBoolLit, is PhpIntLit, is PhpFloatLit, is PhpStringLit, is PhpVariableExpr -> expr
-        is PhpMagicConstExpr -> optimizeMagicConstant(expr, scope) ?: expr
+        is PhpMagicConstExpr -> optimizeMagicConstant(expr, scope)?.also { isDirty = true } ?: expr
         is PhpNameExpr -> {
             val constVal = lookupConstantByNameExpr(expr, scope, collector)
-            constVal?.toAstNode(expr.span) ?: expr
+            if (constVal != null) {
+                isDirty = true
+                constVal.toAstNode(expr.span)
+            } else {
+                expr
+            }
         }
         is PhpVariableVariableExpr -> expr.copy(nameExpression = optimizeExpr(expr.nameExpression, scope, collector))
         is PhpEncapsedStringExpr -> {
@@ -480,6 +569,7 @@ class PhpIntraFileOptimizer(
                         append(literalValue(p, scope, collector)?.toPhpString() ?: "")
                     }
                 }
+                isDirty = true
                 PhpStringLit(folded, span = expr.span)
             } else {
                 expr.copy(parts = optParts)
@@ -584,6 +674,7 @@ class PhpIntraFileOptimizer(
             val optExprs = expr.expressions.map { optimizeExpr(it, scope, collector) }
             val vals = optExprs.map { literalValue(it, scope, collector) }
             if (optExprs.isNotEmpty() && vals.all { it != null }) {
+                isDirty = true
                 PhpBoolLit(vals.none { it is NullVal }, expr.span)
             } else {
                 expr.copy(expressions = optExprs)
@@ -592,7 +683,14 @@ class PhpIntraFileOptimizer(
         is PhpEmptyExpr -> {
             val inner = optimizeExpr(expr.expression, scope, collector)
             val v = literalValue(inner, scope, collector)
-            if (v != null) PhpBoolLit(!v.isTruthy(), expr.span) else expr.copy(expression = inner)
+            if (v != null) {
+                isDirty = true
+                PhpBoolLit(!v.isTruthy(), expr.span)
+            } else if (inner === expr.expression) {
+                expr
+            } else {
+                expr.copy(expression = inner)
+            }
         }
         is PhpIncludeExpr -> expr.copy(expression = optimizeExpr(expr.expression, scope, collector))
         is PhpEvalExpr -> expr.copy(expression = optimizeExpr(expr.expression, scope, collector))
@@ -647,16 +745,19 @@ class PhpIntraFileOptimizer(
             }
             if (resolved != null) {
                 if (cName.equals("class", ignoreCase = true)) {
+                    isDirty = true
                     return PhpStringLit(resolved, span = expr.span)
                 }
                 val classKey = PhpOptimizationContext.normalizeSymbolName(resolved)
                 val envBinding = staticEnv?.classConstants?.get(classKey)?.get(cName)
                 if (envBinding is PhpStaticEnv.ConstBinding.Known) {
+                    isDirty = true
                     return envBinding.value.toAstNode(expr.span)
                 }
                 if (staticEnv == null) {
                     val localVal = collector.classConstants[classKey]?.get(cName)
                     if (localVal != null) {
+                        isDirty = true
                         return localVal.toAstNode(expr.span)
                     }
                 }
@@ -726,7 +827,12 @@ class PhpIntraFileOptimizer(
                 is StrVal -> {
                     val d = PhpCompileTimeValue.parseNumericString(v.value)
                     if (d != null && !v.value.contains('.') && !v.value.contains('e', true)) {
-                        v.value.trim().toLongOrNull()?.let { IntVal(-it) } ?: FloatVal(-d)
+                        val l = v.value.trim().toLongOrNull()
+                        if (l != null) {
+                            if (l == Long.MIN_VALUE) FloatVal(-(l.toDouble())) else IntVal(-l)
+                        } else {
+                            FloatVal(-d)
+                        }
                     } else if (d != null) {
                         FloatVal(-d)
                     } else {
@@ -743,7 +849,14 @@ class PhpIntraFileOptimizer(
             }
             else -> null
         }
-        return folded?.toAstNode(expr.span) ?: expr.copy(operand = operand)
+        return if (folded != null) {
+            isDirty = true
+            folded.toAstNode(expr.span)
+        } else if (operand === expr.operand) {
+            expr
+        } else {
+            expr.copy(operand = operand)
+        }
     }
 
     private fun optimizeCastExpr(
@@ -766,7 +879,14 @@ class PhpIntraFileOptimizer(
             }
             else -> null
         }
-        return folded?.toAstNode(expr.span) ?: expr.copy(expression = inner)
+        return if (folded != null) {
+            isDirty = true
+            folded.toAstNode(expr.span)
+        } else if (inner === expr.expression) {
+            expr
+        } else {
+            expr.copy(expression = inner)
+        }
     }
 
     private fun optimizeBinaryExpr(
@@ -783,25 +903,38 @@ class PhpIntraFileOptimizer(
         // Short-circuit logical operators
         if (op == "&&" || op == "and") {
             if (lv != null) {
-                if (!lv.isTruthy()) return PhpBoolLit(false, expr.span)
+                if (!lv.isTruthy()) {
+                    isDirty = true
+                    return PhpBoolLit(false, expr.span)
+                }
                 val rv = literalValue(right, scope, collector)
-                if (rv != null) return PhpBoolLit(rv.isTruthy(), expr.span)
+                if (rv != null) {
+                    isDirty = true
+                    return PhpBoolLit(rv.isTruthy(), expr.span)
+                }
             }
-            return expr.copy(left = left, right = right)
+            return if (left === expr.left && right === expr.right) expr else expr.copy(left = left, right = right)
         }
         if (op == "||" || op == "or") {
             if (lv != null) {
-                if (lv.isTruthy()) return PhpBoolLit(true, expr.span)
+                if (lv.isTruthy()) {
+                    isDirty = true
+                    return PhpBoolLit(true, expr.span)
+                }
                 val rv = literalValue(right, scope, collector)
-                if (rv != null) return PhpBoolLit(rv.isTruthy(), expr.span)
+                if (rv != null) {
+                    isDirty = true
+                    return PhpBoolLit(rv.isTruthy(), expr.span)
+                }
             }
-            return expr.copy(left = left, right = right)
+            return if (left === expr.left && right === expr.right) expr else expr.copy(left = left, right = right)
         }
         if (op == "??") {
             if (lv != null) {
+                isDirty = true
                 return if (lv is NullVal) right else left
             }
-            return expr.copy(left = left, right = right)
+            return if (left === expr.left && right === expr.right) expr else expr.copy(left = left, right = right)
         }
 
         // Partial concatenation association folding: ($x . "a") . "b" -> $x . "ab"
@@ -809,6 +942,7 @@ class PhpIntraFileOptimizer(
             val lrVal = literalValue(left.right, scope, collector)
             val rVal = literalValue(right, scope, collector)
             if (lrVal != null && rVal != null) {
+                isDirty = true
                 return PhpBinaryExpr(
                     left = left.left,
                     operator = ".",
@@ -820,7 +954,7 @@ class PhpIntraFileOptimizer(
 
         val rv = literalValue(right, scope, collector)
         if (lv == null || rv == null) {
-            return expr.copy(left = left, right = right)
+            return if (left === expr.left && right === expr.right) expr else expr.copy(left = left, right = right)
         }
 
         val folded: PhpCompileTimeValue? = when (op) {
@@ -835,9 +969,9 @@ class PhpIntraFileOptimizer(
             ">" -> lv.phpCompare(rv)?.let { BoolVal(it > 0) }
             ">=" -> lv.phpCompare(rv)?.let { BoolVal(it >= 0) }
             "<=>" -> lv.phpCompare(rv)?.let { IntVal(it.toLong()) }
-            "+" -> evalNumericBinary(lv, rv, allowArrayAdd = true) { a, b -> a + b }
-            "-" -> evalNumericBinary(lv, rv) { a, b -> a - b }
-            "*" -> evalNumericBinary(lv, rv) { a, b -> a * b }
+            "+" -> evalNumericBinary(lv, rv, ArithOp.ADD, allowArrayAdd = true)
+            "-" -> evalNumericBinary(lv, rv, ArithOp.SUB)
+            "*" -> evalNumericBinary(lv, rv, ArithOp.MUL)
             "/" -> evalDivide(lv, rv)
             "%" -> {
                 val b = rv.toPhpInt()
@@ -857,14 +991,21 @@ class PhpIntraFileOptimizer(
             }
             else -> null
         }
-        return folded?.toAstNode(expr.span) ?: expr.copy(left = left, right = right)
+        return if (folded != null) {
+            isDirty = true
+            folded.toAstNode(expr.span)
+        } else if (left === expr.left && right === expr.right) {
+            expr
+        } else {
+            expr.copy(left = left, right = right)
+        }
     }
 
-    private inline fun evalNumericBinary(
+    private fun evalNumericBinary(
         lv: PhpCompileTimeValue,
         rv: PhpCompileTimeValue,
-        allowArrayAdd: Boolean = false,
-        crossinline floatOp: (Double, Double) -> Double
+        op: ArithOp,
+        allowArrayAdd: Boolean = false
     ): PhpCompileTimeValue? {
         if (allowArrayAdd && lv is ArrayVal && rv is ArrayVal) {
             val merged = LinkedHashMap(lv.entries)
@@ -877,19 +1018,43 @@ class PhpIntraFileOptimizer(
         val li = asIntIfExact(lv)
         val ri = asIntIfExact(rv)
         if (li != null && ri != null) {
-            val dRes = floatOp(li.toDouble(), ri.toDouble())
-            if (dRes >= Long.MIN_VALUE.toDouble() && dRes <= Long.MAX_VALUE.toDouble()) {
-                // Use exact Long arithmetic when no overflow
-                val lRes = when {
-                    floatOp(3.0, 2.0) == 5.0 -> li + ri
-                    floatOp(3.0, 2.0) == 1.0 -> li - ri
-                    else -> li * ri
+            return when (op) {
+                ArithOp.ADD -> {
+                    val r = li + ri
+                    if (((li xor r) and (ri xor r)) < 0L) {
+                        FloatVal(li.toDouble() + ri.toDouble())
+                    } else {
+                        IntVal(r)
+                    }
                 }
-                return IntVal(lRes)
+                ArithOp.SUB -> {
+                    val r = li - ri
+                    if (((li xor ri) and (li xor r)) < 0L) {
+                        FloatVal(li.toDouble() - ri.toDouble())
+                    } else {
+                        IntVal(r)
+                    }
+                }
+                ArithOp.MUL -> {
+                    if (li == 0L || ri == 0L) return IntVal(0L)
+                    val r = li * ri
+                    if ((li == Long.MIN_VALUE && ri == -1L) || (ri == Long.MIN_VALUE && li == -1L) || r / li != ri) {
+                        FloatVal(li.toDouble() * ri.toDouble())
+                    } else {
+                        IntVal(r)
+                    }
+                }
             }
-            return FloatVal(dRes)
         }
-        return FloatVal(floatOp(lv.toPhpFloat(), rv.toPhpFloat()))
+        val ld = lv.toPhpFloat()
+        val rd = rv.toPhpFloat()
+        return FloatVal(
+            when (op) {
+                ArithOp.ADD -> ld + rd
+                ArithOp.SUB -> ld - rd
+                ArithOp.MUL -> ld * rd
+            }
+        )
     }
 
     private fun evalDivide(lv: PhpCompileTimeValue, rv: PhpCompileTimeValue): PhpCompileTimeValue? {
@@ -937,7 +1102,8 @@ class PhpIntraFileOptimizer(
         val cond = optimizeExpr(expr.condition, scope, collector)
         val thenExpr = expr.thenExpr?.let { optimizeExpr(it, scope, collector) }
         val elseExpr = optimizeExpr(expr.elseExpr, scope, collector)
-        val condVal = literalValue(cond, scope, collector) ?: return expr.copy(condition = cond, thenExpr = thenExpr, elseExpr = elseExpr)
+        val condVal = literalValue(cond, scope, collector) ?: return if (cond === expr.condition && thenExpr === expr.thenExpr && elseExpr === expr.elseExpr) expr else expr.copy(condition = cond, thenExpr = thenExpr, elseExpr = elseExpr)
+        isDirty = true
         return if (condVal.isTruthy()) {
             thenExpr ?: cond
         } else {
@@ -962,11 +1128,13 @@ class PhpIntraFileOptimizer(
         for (arm in arms) {
             val conds = arm.conditions
             if (conds == null) {
+                isDirty = true
                 return arm.body
             }
             for (c in conds) {
                 val cVal = literalValue(c, scope, collector) ?: return expr.copy(subject = subj, arms = arms)
                 if (subjVal.strictEquals(cVal)) {
+                    isDirty = true
                     return arm.body
                 }
             }
@@ -1013,7 +1181,10 @@ class PhpIntraFileOptimizer(
             inFunctionScope = scope.inFunctionScope
         )
         return when (val result = optFun.optimize(ctx, argValues)) {
-            is PhpOptResult.Value -> result.value.toAstNode(call.span)
+            is PhpOptResult.Value -> {
+                isDirty = true
+                result.value.toAstNode(call.span)
+            }
             PhpOptResult.Leave -> call.copy(callee = optCallee, arguments = optArgs)
         }
     }
@@ -1045,7 +1216,10 @@ class PhpIntraFileOptimizer(
                     inFunctionScope = scope.inFunctionScope
                 )
                 when (val result = optFun.optimize(ctx, listOf(lv))) {
-                    is PhpOptResult.Value -> return result.value.toAstNode(pipe.span)
+                    is PhpOptResult.Value -> {
+                        isDirty = true
+                        return result.value.toAstNode(pipe.span)
+                    }
                     PhpOptResult.Leave -> Unit
                 }
             }
@@ -1069,6 +1243,7 @@ class PhpIntraFileOptimizer(
                 is ArrayVal -> {
                     val key = PhpCompileTimeValue.normalizeArrayKey(indexVal)
                     if (key != null && targetVal.entries.containsKey(key)) {
+                        isDirty = true
                         return targetVal.entries.getValue(key).toAstNode(expr.span)
                     }
                 }
@@ -1077,6 +1252,7 @@ class PhpIntraFileOptimizer(
                         val idx = indexVal.toPhpInt().toInt()
                         val norm = if (idx < 0) targetVal.value.length + idx else idx
                         if (norm in targetVal.value.indices) {
+                            isDirty = true
                             return PhpStringLit(targetVal.value[norm].toString(), span = expr.span)
                         }
                     }
@@ -1181,7 +1357,7 @@ class PhpIntraFileOptimizer(
                 when (val b = staticEnv.constants[candidate]) {
                     is PhpStaticEnv.ConstBinding.Known -> return b.value
                     PhpStaticEnv.ConstBinding.DynamicUnknown -> return null
-                    null -> Unit
+                    null -> if (collector.declaredConstants.contains(candidate)) return null
                 }
             } else if (collector.declaredConstants.contains(candidate)) {
                 return null

@@ -10,6 +10,7 @@ import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpIdentifiers
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -18,6 +19,7 @@ import com.nexustools.kphp.runtime.PhpReference
 import com.nexustools.kphp.runtime.PhpTypeError
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP variable inspection, type conversion, scope extraction, and binary-safe
@@ -672,10 +674,13 @@ object VariablesStdlib {
             }
             else -> null
         }
-        val reader = UnserializeReader(ctx, bytes, allowedClasses)
+        val iniMaxDepth = ctx?.ini?.getCanonical("unserialize_max_depth")?.toIntOrNull() ?: 4096
+        val maxDepth = options?.get("max_depth")?.takeIf { it !is PhpValue.PhpNull }?.toPhpInt()?.toInt() ?: iniMaxDepth
+        val reader = UnserializeReader(ctx, bytes, allowedClasses, maxDepth)
         return try {
             reader.readValue()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             ctx?.triggerError("unserialize(): Error at offset ${reader.pos} of ${bytes.size} bytes", PhpError.E_WARNING)
             PhpValue.PhpBool.FALSE
         }
@@ -684,10 +689,24 @@ object VariablesStdlib {
     private class UnserializeReader(
         private val ctx: PhpContext?,
         private val bytes: ByteArray,
-        private val allowedClasses: Set<String>?
+        private val allowedClasses: Set<String>?,
+        private val maxDepth: Int
     ) {
         var pos: Int = 0
+        private var depth: Int = 0
         private val refs: MutableList<PhpValue> = mutableListOf(PhpValue.PhpNull) // 1-indexed
+
+        private inline fun <T> enterNested(block: () -> T): T {
+            depth++
+            if (maxDepth > 0 && depth > maxDepth) {
+                throw IllegalArgumentException("Maximum unserialize depth of $maxDepth exceeded")
+            }
+            return try {
+                block()
+            } finally {
+                depth--
+            }
+        }
 
         fun readValue(): PhpValue {
             if (pos >= bytes.size) throw IllegalArgumentException("Unexpected end of input")
@@ -737,14 +756,20 @@ object VariablesStdlib {
                     expectChar(':')
                     val count = readUntil(':').toInt()
                     expectChar('{')
-                    val arr = PhpValue.PhpArray(count)
+                    val remaining = bytes.size - pos
+                    if (count < 0 || count > remaining / 4) {
+                        throw IllegalArgumentException("Array element count $count exceeds remaining payload $remaining")
+                    }
+                    val arr = PhpValue.PhpArray(minOf(count, 4096))
                     refs.add(arr)
-                    repeat(count) {
-                        val keyVal = readKey()
-                        val elemVal = readValue()
-                        val key = PhpValue.PhpArray.normalizeKey(keyVal)
-                            ?: PhpValue.PhpArray.StrKey(keyVal.toPhpString())
-                        arr[key] = elemVal
+                    enterNested {
+                        repeat(count) {
+                            val keyVal = readKey()
+                            val elemVal = readValue()
+                            val key = PhpValue.PhpArray.normalizeKey(keyVal)
+                                ?: PhpValue.PhpArray.StrKey(keyVal.toPhpString())
+                            arr[key] = elemVal
+                        }
                     }
                     expectChar('}')
                     arr
@@ -755,35 +780,45 @@ object VariablesStdlib {
                     expectChar(':')
                     val propCount = readUntil(':').toInt()
                     expectChar('{')
+                    val remaining = bytes.size - pos
+                    if (propCount < 0 || propCount > remaining / 4) {
+                        throw IllegalArgumentException("Object property count $propCount exceeds remaining payload $remaining")
+                    }
 
-                    val resolvedCls = resolveTargetClass(className)
+                    val allowed = isClassAllowed(className)
+                    val resolvedCls = if (allowed) resolveTargetClass(className) else resolveIncompleteClass()
                     val obj = PhpValue.PhpObject(resolvedCls, ctx)
+                    if (!allowed) {
+                        obj.writePropertyRaw("__PHP_Incomplete_Class_Name", PhpValue.PhpString.fromString(className))
+                    }
                     refs.add(obj)
 
-                    val rawAssoc = PhpValue.PhpArray(propCount)
-                    repeat(propCount) {
-                        val rawKey = readKey()
-                        val rawVal = readValue()
-                        val keyStr = when (rawKey) {
-                            is PhpValue.PhpString -> rawKey.asUtf8String()
-                            else -> rawKey.toPhpString()
-                        }
-                        val k = PhpValue.PhpArray.normalizeKey(rawKey)
-                            ?: PhpValue.PhpArray.StrKey(keyStr)
-                        rawAssoc[k] = rawVal
+                    val rawAssoc = PhpValue.PhpArray(minOf(propCount, 4096))
+                    enterNested {
+                        repeat(propCount) {
+                            val rawKey = readKey()
+                            val rawVal = readValue()
+                            val keyStr = when (rawKey) {
+                                is PhpValue.PhpString -> rawKey.asUtf8String()
+                                else -> rawKey.toPhpString()
+                            }
+                            val k = PhpValue.PhpArray.normalizeKey(rawKey)
+                                ?: PhpValue.PhpArray.StrKey(keyStr)
+                            rawAssoc[k] = rawVal
 
-                        val cleanProp = demanglePropertyName(rawKey)
-                        obj.writePropertyRaw(cleanProp, rawVal)
+                            val cleanProp = demanglePropertyName(rawKey)
+                            obj.writePropertyRaw(cleanProp, rawVal)
+                        }
                     }
                     expectChar('}')
 
-                    if (ctx != null && resolvedCls.hasMagicUnserialize) {
+                    if (allowed && ctx != null && resolvedCls.hasMagicUnserialize) {
                         resolvedCls.getMethodCanonical(PhpProtocolNames.UNSERIALIZE)?.invoker?.invoke(
                             ctx,
                             obj,
                             listOf(PhpLiteralCell(rawAssoc))
                         )
-                    } else if (ctx != null && resolvedCls.hasMagicWakeup) {
+                    } else if (allowed && ctx != null && resolvedCls.hasMagicWakeup) {
                         resolvedCls.getMethodCanonical(PhpProtocolNames.WAKEUP)?.invoker?.invoke(ctx, obj, emptyList())
                     }
                     obj
@@ -794,15 +829,21 @@ object VariablesStdlib {
                     expectChar(':')
                     val dataLen = readUntil(':').toInt()
                     expectChar('{')
-                    if (pos + dataLen > bytes.size) throw IllegalArgumentException("Truncated C: payload")
+                    if (dataLen < 0 || dataLen > bytes.size - pos) {
+                        throw IllegalArgumentException("Truncated C: payload")
+                    }
                     val payload = bytes.copyOfRange(pos, pos + dataLen)
                     pos += dataLen
                     expectChar('}')
 
-                    val resolvedCls = resolveTargetClass(className)
+                    val allowed = isClassAllowed(className)
+                    val resolvedCls = if (allowed) resolveTargetClass(className) else resolveIncompleteClass()
                     val obj = PhpValue.PhpObject(resolvedCls, ctx)
+                    if (!allowed) {
+                        obj.writePropertyRaw("__PHP_Incomplete_Class_Name", PhpValue.PhpString.fromString(className))
+                    }
                     refs.add(obj)
-                    if (ctx != null && resolvedCls.implementsInterfaceCanonical(PhpProtocolNames.SERIALIZABLE)) {
+                    if (allowed && ctx != null && resolvedCls.implementsInterfaceCanonical(PhpProtocolNames.SERIALIZABLE)) {
                         resolvedCls.getMethodCanonical("unserialize")?.invoker?.invoke(
                             ctx,
                             obj,
@@ -819,12 +860,19 @@ object VariablesStdlib {
                     if (sep <= 0) throw IllegalArgumentException("Invalid enum spec '$spec'")
                     val enumName = spec.substring(0, sep)
                     val caseName = spec.substring(sep + 1)
-                    val enumMeta = ctx?.enums?.get(PhpIdentifiers.normalizeRegistryName(enumName))
-                        ?: throw IllegalArgumentException("Enum $enumName not found")
-                    val enumCase = enumMeta.getCase(caseName)
-                        ?: throw IllegalArgumentException("Enum case $enumName::$caseName not found")
-                    refs.add(enumCase)
-                    enumCase
+                    if (!isClassAllowed(enumName)) {
+                        val obj = PhpValue.PhpObject(resolveIncompleteClass(), ctx)
+                        obj.writePropertyRaw("__PHP_Incomplete_Class_Name", PhpValue.PhpString.fromString(enumName))
+                        refs.add(obj)
+                        obj
+                    } else {
+                        val enumMeta = ctx?.enums?.get(PhpIdentifiers.normalizeRegistryName(enumName))
+                            ?: throw IllegalArgumentException("Enum $enumName not found")
+                        val enumCase = enumMeta.getCase(caseName)
+                            ?: throw IllegalArgumentException("Enum case $enumName::$caseName not found")
+                        refs.add(enumCase)
+                        enumCase
+                    }
                 }
                 'r', 'R' -> {
                     expectChar(':')
@@ -859,7 +907,7 @@ object VariablesStdlib {
         private fun readLengthPrefixedBytes(): ByteArray {
             expectChar(':')
             val len = readUntil(':').toInt()
-            if (len < 0 || pos + 1 + len + 1 > bytes.size) {
+            if (len < 0 || len > bytes.size - pos - 2) {
                 throw IllegalArgumentException("Invalid string length $len")
             }
             expectChar('"')
@@ -888,11 +936,15 @@ object VariablesStdlib {
             pos++
         }
 
+        private fun isClassAllowed(className: String): Boolean {
+            if (allowedClasses == null) return true
+            return PhpIdentifiers.normalizeRegistryName(className) in allowedClasses
+        }
+
+        private fun resolveIncompleteClass(): PhpClassMeta =
+            ctx?.classes?.get("__php_incomplete_class") ?: PhpClassMeta("__PHP_Incomplete_Class")
+
         private fun resolveTargetClass(className: String): PhpClassMeta {
-            val norm = PhpIdentifiers.normalizeRegistryName(className)
-            if (allowedClasses != null && norm !in allowedClasses) {
-                return PhpClassMeta("__PHP_Incomplete_Class")
-            }
             return ctx?.tryResolveClass(className) ?: PhpClassMeta(className)
         }
 

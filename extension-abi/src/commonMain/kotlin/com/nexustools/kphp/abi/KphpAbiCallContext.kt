@@ -6,6 +6,9 @@ package com.nexustools.kphp.abi
 interface KphpAbiCallContext {
     val lastError: String?
 
+    val runtimeContextHandle: Any?
+        get() = null
+
     fun log(level: Int, message: String)
 
     fun setLastError(message: String)

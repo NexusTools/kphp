@@ -81,11 +81,21 @@ class PhpContext(
     var currentDir: String = ""
     var currentLine: Int = 0
     var executionDepth: Int = 0
+    var hasExited: Boolean = false
+        private set
+    var exitCode: Int = 0
+        private set
+
+    fun recordExit(signal: PhpExitSignal) {
+        hasExited = true
+        exitCode = signal.exitCode
+    }
 
     // Pre-allocated parallel lightweight call-frame arrays (zero PhpScope allocation per call).
     var frameMeta: Array<PhpFrameMetadata?> = arrayOfNulls(64)
     var frameLines: IntArray = IntArray(64)
     var frameArgs: Array<Array<Any?>?> = arrayOfNulls(64)
+    private var frameRawArgs: Array<List<PhpReference>?> = arrayOfNulls(64)
     var frameDepth: Int = 0
 
     private var frameFiles: Array<String?> = arrayOfNulls(64)
@@ -222,6 +232,32 @@ class PhpContext(
         frameMeta[d] = meta
         frameLines[d] = line
         frameArgs[d] = args
+        frameRawArgs[d] = null
+        frameFiles[d] = currentFile
+        frameCurrentClasses[d] = currentClass
+        frameCalledClasses[d] = calledClass
+        frameReceivers[d] = targetObject
+        frameScopes[d] = null
+        frameIsScopePushed[d] = false
+        frameDepth = d + 1
+    }
+
+    internal fun pushLightweightFrameDeferred(
+        meta: PhpFrameMetadata,
+        line: Int = currentLine,
+        rawArgs: List<PhpReference>? = null,
+        currentClass: PhpClassMeta? = null,
+        calledClass: PhpClassMeta? = currentClass,
+        targetObject: PhpValue.PhpObject? = null
+    ) {
+        val d = frameDepth
+        if (d >= frameMeta.size) {
+            growFrameArrays(d * 2)
+        }
+        frameMeta[d] = meta
+        frameLines[d] = line
+        frameArgs[d] = null
+        frameRawArgs[d] = rawArgs
         frameFiles[d] = currentFile
         frameCurrentClasses[d] = currentClass
         frameCalledClasses[d] = calledClass
@@ -237,6 +273,7 @@ class PhpContext(
         val idx = d - 1
         frameMeta[idx] = null
         frameArgs[idx] = null
+        frameRawArgs[idx] = null
         frameFiles[idx] = null
         frameCurrentClasses[idx] = null
         frameCalledClasses[idx] = null
@@ -250,6 +287,7 @@ class PhpContext(
         frameMeta = frameMeta.copyOf(newCap)
         frameLines = frameLines.copyOf(newCap)
         frameArgs = frameArgs.copyOf(newCap)
+        frameRawArgs = frameRawArgs.copyOf(newCap)
         frameFiles = frameFiles.copyOf(newCap)
         frameCurrentClasses = frameCurrentClasses.copyOf(newCap)
         frameCalledClasses = frameCalledClasses.copyOf(newCap)
@@ -300,7 +338,8 @@ class PhpContext(
             callKind = callType ?: "->"
         )
         frameLines[d] = line
-        frameArgs[d] = if (scope.callArgs.isEmpty()) null else Array(scope.callArgs.size) { scope.callArgs[it].get() }
+        frameArgs[d] = null
+        frameRawArgs[d] = if (scope.callArgs.isEmpty()) null else scope.callArgs
         frameFiles[d] = file
         frameCurrentClasses[d] = currentClass
         frameCalledClasses[d] = calledClass
@@ -360,78 +399,77 @@ class PhpContext(
         return if (scopeStack.size >= 2) scopeStack[scopeStack.size - 2] else null
     }
 
-    fun getCurrentFunctionArgs(): List<PhpValue> {
-        val d = frameDepth
-        if (d > 0) {
-            val scope = frameScopes[d - 1]
+    private fun frameArgsForSlot(slot: Int, fallbackScope: PhpScope?): List<PhpValue> {
+        if (slot >= 0) {
+            val scope = frameScopes[slot]
             if (scope != null && scope.callArgs.isNotEmpty()) {
                 return scope.callArgs.map { it.get() }
             }
-            val arr = frameArgs[d - 1] ?: return emptyList()
-            return List(arr.size) { toVal(arr[it]) }
+            frameRawArgs[slot]?.let { raw ->
+                return if (raw.isEmpty()) emptyList() else raw.map { it.get() }
+            }
+            frameArgs[slot]?.let { arr ->
+                return List(arr.size) { toVal(arr[it]) }
+            }
         }
-        return scopeStack.lastOrNull()?.callArgs?.map { it.get() } ?: emptyList()
+        return fallbackScope?.callArgs?.map { it.get() } ?: emptyList()
+    }
+
+    private fun frameArgCountForSlot(slot: Int, fallbackScope: PhpScope?): Int {
+        if (slot >= 0) {
+            val scope = frameScopes[slot]
+            if (scope != null && scope.callArgs.isNotEmpty()) return scope.callArgs.size
+            frameRawArgs[slot]?.let { return it.size }
+            frameArgs[slot]?.let { return it.size }
+        }
+        return fallbackScope?.callArgs?.size ?: 0
+    }
+
+    private fun frameArgForSlot(slot: Int, index: Int, fallbackScope: PhpScope?): PhpValue? {
+        if (slot >= 0) {
+            val scope = frameScopes[slot]
+            if (scope != null && scope.callArgs.isNotEmpty()) {
+                return if (index in scope.callArgs.indices) scope.callArgs[index].get() else null
+            }
+            frameRawArgs[slot]?.let { raw ->
+                return if (index in raw.indices) raw[index].get() else null
+            }
+            frameArgs[slot]?.let { arr ->
+                return if (index in arr.indices) toVal(arr[index]) else null
+            }
+        }
+        val args = fallbackScope?.callArgs ?: return null
+        return if (index in args.indices) args[index].get() else null
+    }
+
+    fun getCurrentFunctionArgs(): List<PhpValue> {
+        val d = frameDepth
+        return frameArgsForSlot(if (d > 0) d - 1 else -1, scopeStack.lastOrNull())
     }
 
     fun getCurrentFunctionArgCount(): Int {
         val d = frameDepth
-        if (d > 0) {
-            val scope = frameScopes[d - 1]
-            if (scope != null && scope.callArgs.isNotEmpty()) return scope.callArgs.size
-            return frameArgs[d - 1]?.size ?: 0
-        }
-        return scopeStack.lastOrNull()?.callArgs?.size ?: 0
+        return frameArgCountForSlot(if (d > 0) d - 1 else -1, scopeStack.lastOrNull())
     }
 
     fun getCurrentFunctionArg(index: Int): PhpValue? {
         val d = frameDepth
-        if (d > 0) {
-            val scope = frameScopes[d - 1]
-            if (scope != null && scope.callArgs.isNotEmpty()) {
-                return if (index in scope.callArgs.indices) scope.callArgs[index].get() else null
-            }
-            val arr = frameArgs[d - 1] ?: return null
-            return if (index in arr.indices) toVal(arr[index]) else null
-        }
-        val args = scopeStack.lastOrNull()?.callArgs ?: return null
-        return if (index in args.indices) args[index].get() else null
+        return frameArgForSlot(if (d > 0) d - 1 else -1, index, scopeStack.lastOrNull())
     }
 
     fun getCallerFunctionArgs(): List<PhpValue> {
         val d = frameDepth
-        if (d >= 2) {
-            val scope = frameScopes[d - 2]
-            if (scope != null && scope.callArgs.isNotEmpty()) {
-                return scope.callArgs.map { it.get() }
-            }
-            val arr = frameArgs[d - 2] ?: return emptyList()
-            return List(arr.size) { toVal(arr[it]) }
-        }
-        return callerScope()?.callArgs?.map { it.get() } ?: emptyList()
+        return frameArgsForSlot(if (d >= 2) d - 2 else -1, callerScope())
     }
 
     fun getCallerFunctionArgCount(): Int {
         val d = frameDepth
-        if (d >= 2) {
-            val scope = frameScopes[d - 2]
-            if (scope != null && scope.callArgs.isNotEmpty()) return scope.callArgs.size
-            return frameArgs[d - 2]?.size ?: 0
-        }
-        return callerScope()?.callArgs?.size ?: 0
+        return frameArgCountForSlot(if (d >= 2) d - 2 else -1, callerScope())
     }
 
     fun getCallerFunctionArg(index: Int): PhpValue? {
         val d = frameDepth
-        if (d >= 2) {
-            val scope = frameScopes[d - 2]
-            if (scope != null && scope.callArgs.isNotEmpty()) {
-                return if (index in scope.callArgs.indices) scope.callArgs[index].get() else null
-            }
-            val arr = frameArgs[d - 2] ?: return null
-            return if (index in arr.indices) toVal(arr[index]) else null
-        }
-        val args = callerScope()?.callArgs ?: return null
-        return if (index in args.indices) args[index].get() else null
+        return frameArgForSlot(if (d >= 2) d - 2 else -1, index, callerScope())
     }
 
     private fun bindSuperglobalCell(name: String): PhpReference {
@@ -971,18 +1009,20 @@ class PhpContext(
                 writePropertyRaw("name", PhpValue.PhpString.fromString(receiver.caseName))
                 receiver.backingValue?.let { writePropertyRaw("value", it) }
             }
-            pushLightweightFrame(
+            pushLightweightFrameDeferred(
                 meta = methodMeta.frameMetadata,
                 line = currentLine,
-                args = packArgsForFrame(args),
+                rawArgs = if (args.isEmpty()) null else args,
                 currentClass = enumClassMeta,
                 calledClass = enumClassMeta,
                 targetObject = wrapper
             )
-            return try {
-                invoker.invoke(this, wrapper, args)
-            } finally {
-                popLightweightFrame()
+            return withActiveContext {
+                try {
+                    invoker.invoke(this, wrapper, args)
+                } finally {
+                    popLightweightFrame()
+                }
             }
         }
         if (receiver !is PhpValue.PhpObject) {
@@ -997,18 +1037,20 @@ class PhpContext(
             } else {
                 receiver.classMeta
             }
-            pushLightweightFrame(
+            pushLightweightFrameDeferred(
                 meta = methodMeta.frameMetadata,
                 line = currentLine,
-                args = packArgsForFrame(args),
+                rawArgs = if (args.isEmpty()) null else args,
                 currentClass = declaringCls,
                 calledClass = receiver.classMeta,
                 targetObject = if (methodMeta.isStatic) null else receiver
             )
-            return try {
-                methodMeta.invoker.invoke(this, receiver, args)
-            } finally {
-                popLightweightFrame()
+            return withActiveContext {
+                try {
+                    methodMeta.invoker.invoke(this, receiver, args)
+                } finally {
+                    popLightweightFrame()
+                }
             }
         }
         if (receiver.classMeta.hasMagicCall) {
@@ -1016,22 +1058,24 @@ class PhpContext(
             if (magic?.invoker != null) {
                 val argsArr = PhpValue.PhpArray(args.size)
                 for (a in args) argsArr.append(a.get())
-                pushLightweightFrame(
+                pushLightweightFrameDeferred(
                     meta = magic.frameMetadata,
                     line = currentLine,
-                    args = packArgsForFrame(args),
+                    rawArgs = if (args.isEmpty()) null else args,
                     currentClass = receiver.classMeta,
                     calledClass = receiver.classMeta,
                     targetObject = receiver
                 )
-                return try {
-                    magic.invoker.invoke(
-                        this,
-                        receiver,
-                        listOf(PhpLiteralCell(PhpValue.PhpString.fromString(originalMethodName)), PhpLiteralCell(argsArr))
-                    )
-                } finally {
-                    popLightweightFrame()
+                return withActiveContext {
+                    try {
+                        magic.invoker.invoke(
+                            this,
+                            receiver,
+                            listOf(PhpLiteralCell(PhpValue.PhpString.fromString(originalMethodName)), PhpLiteralCell(argsArr))
+                        )
+                    } finally {
+                        popLightweightFrame()
+                    }
                 }
             }
         }
@@ -1064,18 +1108,20 @@ class PhpContext(
                     val m = enumMeta.getMethodCanonical(canonicalMethodName)
                     if (m?.invoker != null) {
                         val enumCls = enumMeta.asClassMeta()
-                        pushLightweightFrame(
+                        pushLightweightFrameDeferred(
                             meta = m.frameMetadata,
                             line = currentLine,
-                            args = packArgsForFrame(args),
+                            rawArgs = if (args.isEmpty()) null else args,
                             currentClass = enumCls,
                             calledClass = enumCls,
                             targetObject = null
                         )
-                        return try {
-                            m.invoker.invoke(this, null, args)
-                        } finally {
-                            popLightweightFrame()
+                        return withActiveContext {
+                            try {
+                                m.invoker.invoke(this, null, args)
+                            } finally {
+                                popLightweightFrame()
+                            }
                         }
                     }
                 }
@@ -1092,18 +1138,20 @@ class PhpContext(
             } else {
                 cls
             }
-            pushLightweightFrame(
+            pushLightweightFrameDeferred(
                 meta = methodMeta.frameMetadata,
                 line = currentLine,
-                args = packArgsForFrame(args),
+                rawArgs = if (args.isEmpty()) null else args,
                 currentClass = declaringCls,
                 calledClass = cls,
                 targetObject = null
             )
-            return try {
-                methodMeta.invoker.invoke(this, null, args)
-            } finally {
-                popLightweightFrame()
+            return withActiveContext {
+                try {
+                    methodMeta.invoker.invoke(this, null, args)
+                } finally {
+                    popLightweightFrame()
+                }
             }
         }
         if (cls.hasMagicCallStatic) {
@@ -1111,22 +1159,24 @@ class PhpContext(
             if (magic?.invoker != null) {
                 val argsArr = PhpValue.PhpArray(args.size)
                 for (a in args) argsArr.append(a.get())
-                pushLightweightFrame(
+                pushLightweightFrameDeferred(
                     meta = magic.frameMetadata,
                     line = currentLine,
-                    args = packArgsForFrame(args),
+                    rawArgs = if (args.isEmpty()) null else args,
                     currentClass = cls,
                     calledClass = cls,
                     targetObject = null
                 )
-                return try {
-                    magic.invoker.invoke(
-                        this,
-                        null,
-                        listOf(PhpLiteralCell(PhpValue.PhpString.fromString(originalMethodName)), PhpLiteralCell(argsArr))
-                    )
-                } finally {
-                    popLightweightFrame()
+                return withActiveContext {
+                    try {
+                        magic.invoker.invoke(
+                            this,
+                            null,
+                            listOf(PhpLiteralCell(PhpValue.PhpString.fromString(originalMethodName)), PhpLiteralCell(argsArr))
+                        )
+                    } finally {
+                        popLightweightFrame()
+                    }
                 }
             }
         }
@@ -1149,18 +1199,20 @@ class PhpContext(
     ): PhpValue {
         val fn = functions[canonicalName]
             ?: throw PhpFatalError("Call to undefined function $originalName()")
-        pushLightweightFrame(
+        pushLightweightFrameDeferred(
             meta = fn.frameMetadata,
             line = currentLine,
-            args = packArgsForFrame(args),
+            rawArgs = if (args.isEmpty()) null else args,
             currentClass = null,
             calledClass = null,
             targetObject = null
         )
-        return try {
-            fn.invoke(this, args)
-        } finally {
-            popLightweightFrame()
+        return withActiveContext {
+            try {
+                fn.invoke(this, args)
+            } finally {
+                popLightweightFrame()
+            }
         }
     }
 
@@ -1171,27 +1223,20 @@ class PhpContext(
 
     fun callCallable(callable: PhpValue, args: List<PhpReference> = emptyList()): PhpValue = when (callable) {
         is PhpValue.PhpClosure -> {
-            val fnName = callable.name ?: "{closure}"
-            val meta = PhpFrameMetadata(
-                canonicalId = PhpIdentifiers.toLowercaseAsciiIfNeeded(fnName),
-                originalClassName = callable.boundScope?.originalClassName ?: "",
-                originalFunctionName = fnName,
-                originalNamespace = callable.boundScope?.originalNamespace ?: "",
-                filePath = currentFile,
-                callKind = if (callable.boundThis != null) "->" else if (callable.boundScope != null) "::" else ""
-            )
-            pushLightweightFrame(
-                meta = meta,
+            pushLightweightFrameDeferred(
+                meta = callable.frameMetadata(),
                 line = currentLine,
-                args = packArgsForFrame(args),
+                rawArgs = if (args.isEmpty()) null else args,
                 currentClass = callable.boundScope,
                 calledClass = callable.boundScope,
                 targetObject = callable.boundThis
             )
-            try {
-                callable.invoke(this, args)
-            } finally {
-                popLightweightFrame()
+            withActiveContext {
+                try {
+                    callable.invoke(this, args)
+                } finally {
+                    popLightweightFrame()
+                }
             }
         }
         is PhpValue.PhpString -> {
@@ -1381,7 +1426,7 @@ class PhpContext(
             outLines[outIdx] = frameLines[i]
             outFiles[outIdx] = frameFiles[i]
             if (outArgs != null) {
-                outArgs[outIdx] = frameArgs[i]
+                outArgs[outIdx] = frameArgs[i] ?: frameRawArgs[i]?.let { packArgsForFrame(it) }
             }
             if (outReceivers != null) {
                 outReceivers[outIdx] = frameReceivers[i]
@@ -1580,6 +1625,9 @@ class PhpContext(
 
     fun include(filepath: String): PhpValue {
         val resolved = resolveFilePath(filepath)
+        if (resolved.isEmpty()) {
+            return PhpValue.PhpBool.FALSE
+        }
         includedFiles.add(normalizeIncludedKey(resolved))
         if (!KNodeFs.existsSync(resolved)) {
             triggerError("include($filepath): Failed to open stream: No such file or directory", PhpError.E_WARNING)
@@ -1591,16 +1639,21 @@ class PhpContext(
         val prevDir = currentDir
         currentFile = resolved.replace('\\', '/')
         currentDir = FileSystemStdlib.pathDirname(resolved).replace('\\', '/')
-        return try {
-            executor(this, resolved)
-        } finally {
-            currentFile = prevFile
-            currentDir = prevDir
+        return withActiveContext {
+            try {
+                executor(this, resolved)
+            } finally {
+                currentFile = prevFile
+                currentDir = prevDir
+            }
         }
     }
 
     fun includeOnce(filepath: String): PhpValue {
         val resolved = resolveFilePath(filepath)
+        if (resolved.isEmpty()) {
+            return PhpValue.PhpBool.FALSE
+        }
         if (includedFiles.contains(normalizeIncludedKey(resolved))) {
             return PhpValue.PhpBool.TRUE
         }
@@ -1609,10 +1662,10 @@ class PhpContext(
 
     fun require(filepath: String): PhpValue {
         val resolved = resolveFilePath(filepath)
-        includedFiles.add(normalizeIncludedKey(resolved))
-        if (!KNodeFs.existsSync(resolved)) {
+        if (resolved.isEmpty() || !KNodeFs.existsSync(resolved)) {
             throw PhpFatalError("require($filepath): Failed opening required '$filepath'", phpFile = currentFile, phpLine = currentLine)
         }
+        includedFiles.add(normalizeIncludedKey(resolved))
         val executor = fileExecutor
             ?: throw PhpFatalError("No file executor configured to require '$resolved'")
         executionDepth++
@@ -1621,21 +1674,29 @@ class PhpContext(
         val prevDir = currentDir
         currentFile = resolved.replace('\\', '/')
         currentDir = FileSystemStdlib.pathDirname(resolved).replace('\\', '/')
-        return try {
-            executor(this, resolved)
-        } finally {
-            currentFile = prevFile
-            currentDir = prevDir
-            if (isTopLevel) {
-                runShutdownFunctions()
-                outputBuffer.flushAll(this)
+        return withActiveContext {
+            try {
+                executor(this, resolved)
+            } finally {
+                try {
+                    currentFile = prevFile
+                    currentDir = prevDir
+                    if (isTopLevel) {
+                        runShutdownFunctions()
+                        outputBuffer.flushAll(this)
+                    }
+                } finally {
+                    executionDepth--
+                }
             }
-            executionDepth--
         }
     }
 
     fun requireOnce(filepath: String): PhpValue {
         val resolved = resolveFilePath(filepath)
+        if (resolved.isEmpty()) {
+            throw PhpFatalError("require_once($filepath): Failed opening required '$filepath'", phpFile = currentFile, phpLine = currentLine)
+        }
         if (includedFiles.contains(normalizeIncludedKey(resolved))) {
             return PhpValue.PhpBool.TRUE
         }
@@ -1645,27 +1706,34 @@ class PhpContext(
     fun eval(code: String, filepath: String = "eval"): PhpValue {
         val executor = codeExecutor
             ?: throw PhpFatalError("No code executor configured for eval()")
+        val resolved = if (filepath != "eval") resolveFilePath(filepath) else ""
         executionDepth++
         val isTopLevel = executionDepth == 1
         val prevFile = currentFile
         val prevDir = currentDir
-        if (filepath != "eval") {
-            val resolved = resolveFilePath(filepath)
+        if (resolved.isNotEmpty()) {
             currentFile = resolved.replace('\\', '/')
             currentDir = FileSystemStdlib.pathDirname(resolved).replace('\\', '/')
         }
-        return try {
-            executor(this, code, filepath)
-        } catch (exitSignal: PhpExitSignal) {
-            exitSignal.status
-        } finally {
-            currentFile = prevFile
-            currentDir = prevDir
-            if (isTopLevel) {
-                runShutdownFunctions()
-                outputBuffer.flushAll(this)
+        return withActiveContext {
+            try {
+                executor(this, code, filepath)
+            } catch (exitSignal: PhpExitSignal) {
+                recordExit(exitSignal)
+                if (!isTopLevel) throw exitSignal
+                exitSignal.status
+            } finally {
+                try {
+                    currentFile = prevFile
+                    currentDir = prevDir
+                    if (isTopLevel) {
+                        runShutdownFunctions()
+                        outputBuffer.flushAll(this)
+                    }
+                } finally {
+                    executionDepth--
+                }
             }
-            executionDepth--
         }
     }
 
@@ -1744,7 +1812,7 @@ class PhpContext(
             }
         }
         activeResources.clear()
-        engine.contexts.remove(this)
+        engine.removeContext(this)
         vars.clear()
         scopeStack.clear()
         currentClassStack.clear()
@@ -1753,6 +1821,7 @@ class PhpContext(
         if (frameDepth > 0) {
             frameMeta.fill(null, 0, frameDepth)
             frameArgs.fill(null, 0, frameDepth)
+            frameRawArgs.fill(null, 0, frameDepth)
             frameFiles.fill(null, 0, frameDepth)
             frameCurrentClasses.fill(null, 0, frameDepth)
             frameCalledClasses.fill(null, 0, frameDepth)
@@ -1782,6 +1851,17 @@ class PhpContext(
     }
 
     // --- Internal Allocation-Free Helpers ---
+
+    private inline fun <T> withActiveContext(block: () -> T): T {
+        val prev = currentPhpContextOrNull()
+        if (prev === this) return block()
+        setCurrentPhpContext(this)
+        return try {
+            block()
+        } finally {
+            setCurrentPhpContext(prev)
+        }
+    }
 
     private fun packArgsForFrame(args: List<PhpReference>): Array<Any?>? {
         if (args.isEmpty()) return null

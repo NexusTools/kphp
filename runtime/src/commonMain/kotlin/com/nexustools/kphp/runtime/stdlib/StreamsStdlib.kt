@@ -6,14 +6,18 @@ import com.nexustools.knode.modules.path.KNodePath
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpValue
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP 8.5 streams stdlib supporting `file://`, local paths, `php://input`, `php://output`,
  * `php://memory`, `php://temp`, `php://stdout`, and `php://stderr` backed by `KNodeFs`.
  */
 object StreamsStdlib {
+    private val IMPLEMENTED_WRAPPERS = listOf("php", "file")
+
     const val SEEK_SET: Int = 0
     const val SEEK_CUR: Int = 1
     const val SEEK_END: Int = 2
@@ -81,7 +85,8 @@ object StreamsStdlib {
 
         override fun size(): Long = try {
             KNodeFs.statSync(uri).size
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             0L
         }
 
@@ -247,7 +252,8 @@ object StreamsStdlib {
             if (backend is FileStreamBackend) {
                 try {
                     FileSystemStdlib.statsToPhpArray(KNodeFs.statSync(backend.uri))
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                     PhpValue.PhpBool.FALSE
                 }
             } else {
@@ -262,7 +268,8 @@ object StreamsStdlib {
                 try {
                     KNodeFs.truncateSync(backend.uri, size)
                     PhpValue.PhpBool.TRUE
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                     PhpValue.PhpBool.FALSE
                 }
             } else {
@@ -283,7 +290,7 @@ object StreamsStdlib {
         },
         PhpFunction("stream_get_wrappers") { _, _ ->
             PhpValue.PhpArray().apply {
-                for (w in listOf("php", "file", "glob", "data", "http", "https", "ftp", "ftps", "compress.zlib")) {
+                for (w in IMPLEMENTED_WRAPPERS) {
                     append(PhpValue.PhpString.fromString(w))
                 }
             }
@@ -367,7 +374,8 @@ object StreamsStdlib {
                 return PhpValue.PhpBool.FALSE
             }
         }
-        val localPath = FileSystemStdlib.resolveLocalPath(ctx, rawFilename)
+        val localPath = FileSystemStdlib.resolveLocalPathOrNull(ctx, rawFilename)
+            ?: return PhpValue.PhpBool.FALSE
         return try {
             val fd = KNodeFs.openSync(localPath, nodeFlags, 0b110110110)
             val canRead = cleanMode.contains('+') || cleanMode == "r"
@@ -378,6 +386,7 @@ object StreamsStdlib {
             ctx.activeResources[res.id] = res
             res
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             ctx.triggerError("fopen($rawFilename): Failed to open stream: ${t.message}", PhpError.E_WARNING)
             PhpValue.PhpBool.FALSE
         }

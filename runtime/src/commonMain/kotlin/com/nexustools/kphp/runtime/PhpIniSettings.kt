@@ -103,7 +103,9 @@ class PhpIniSettings(
             "short_open_tag" to "1",
             "zend.assertions" to "1",
             "assert.active" to "1",
-            "allow_url_fopen" to "1"
+            "allow_url_fopen" to "1",
+            "unserialize_max_depth" to "4096",
+            "open_basedir" to ""
         )
     }
 }

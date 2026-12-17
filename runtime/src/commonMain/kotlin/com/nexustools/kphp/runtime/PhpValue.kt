@@ -313,9 +313,11 @@ sealed class PhpValue : DynamoForeignValue {
             var packedRefs: Array<PhpReference?>? = null,
             var packedSize: Int = 0,
             var map: LinkedHashMap<Key, Entry>? = null,
+            var mapOrder: ArrayList<Entry>? = null,
             var nextIntKey: Long = 0L,
-            var refCount: Int = 1,
-            var pointerIndex: Int = 0
+            val refCount: AtomicInt = AtomicInt(1),
+            var pointerIndex: Int = 0,
+            val isImmutableTemplate: Boolean = false
         ) {
             val isPacked: Boolean
                 get() = map == null
@@ -338,10 +340,10 @@ sealed class PhpValue : DynamoForeignValue {
             get() = storage.isPacked
 
         val isShared: Boolean
-            get() = storage.refCount > 1
+            get() = storage.isImmutableTemplate || storage.refCount.load() > 1
 
         val currentRefCount: Int
-            get() = storage.refCount
+            get() = storage.refCount.load()
 
         val storageToken: Any
             get() = storage
@@ -349,6 +351,9 @@ sealed class PhpValue : DynamoForeignValue {
         var pointerIndex: Int
             get() = storage.pointerIndex
             set(value) {
+                if (storage.isImmutableTemplate) {
+                    ensureUnique()
+                }
                 storage.pointerIndex = value
             }
 
@@ -378,18 +383,33 @@ sealed class PhpValue : DynamoForeignValue {
          * Returns a shallow COW handle sharing the underlying storage until either handle mutates.
          */
         fun share(): PhpArray {
-            storage.refCount++
+            if (!storage.isImmutableTemplate) {
+                storage.refCount.fetchAndAdd(1)
+            }
             return PhpArray(storage)
         }
 
         /**
-         * Marks this array's storage as shared template storage so callers via [fromTemplate]
-         * share without copying until mutated.
+         * Marks this array's storage as shared immutable template storage so callers via [fromTemplate]
+         * share without copying or atomic refCount contention until mutated.
          */
         fun asTemplate(): PhpArray {
-            if (storage.refCount < 2) {
-                storage.refCount = 2
-            }
+            val cur = storage
+            if (cur.isImmutableTemplate) return this
+            ensureUnique()
+            val s = storage
+            val order = s.map?.let { m -> s.mapOrder ?: ArrayList(m.values) }
+            storage = ArrayStorage(
+                packed = s.packed,
+                packedRefs = s.packedRefs,
+                packedSize = s.packedSize,
+                map = s.map,
+                mapOrder = order,
+                nextIntKey = s.nextIntKey,
+                refCount = AtomicInt(1),
+                pointerIndex = s.pointerIndex,
+                isImmutableTemplate = true
+            )
             return this
         }
 
@@ -420,7 +440,7 @@ sealed class PhpValue : DynamoForeignValue {
                         packedSize = n,
                         map = null,
                         nextIntKey = s.nextIntKey,
-                        refCount = 1,
+                        refCount = AtomicInt(1),
                         pointerIndex = 0
                     )
                 )
@@ -435,7 +455,7 @@ sealed class PhpValue : DynamoForeignValue {
                 ArrayStorage(
                     map = newMap,
                     nextIntKey = s.nextIntKey,
-                    refCount = 1,
+                    refCount = AtomicInt(1),
                     pointerIndex = 0
                 )
             )
@@ -443,8 +463,10 @@ sealed class PhpValue : DynamoForeignValue {
 
         private fun ensureUnique() {
             val old = storage
-            if (old.refCount <= 1) return
-            old.refCount--
+            if (!old.isImmutableTemplate) {
+                if (old.refCount.load() <= 1) return
+                old.refCount.fetchAndAdd(-1)
+            }
             val oldMap = old.map
             if (oldMap == null) {
                 val n = old.packedSize
@@ -466,7 +488,7 @@ sealed class PhpValue : DynamoForeignValue {
                     packedSize = n,
                     map = null,
                     nextIntKey = old.nextIntKey,
-                    refCount = 1,
+                    refCount = AtomicInt(1),
                     pointerIndex = old.pointerIndex
                 )
             } else {
@@ -479,7 +501,7 @@ sealed class PhpValue : DynamoForeignValue {
                 storage = ArrayStorage(
                     map = clonedMap,
                     nextIntKey = old.nextIntKey,
-                    refCount = 1,
+                    refCount = AtomicInt(1),
                     pointerIndex = old.pointerIndex
                 )
             }
@@ -594,7 +616,9 @@ sealed class PhpValue : DynamoForeignValue {
             if (key is IntKey && key.value >= s.nextIntKey) {
                 s.nextIntKey = key.value + 1L
             }
-            m[key] = Entry(key, PhpNull, cell)
+            val newEntry = Entry(key, PhpNull, cell)
+            m[key] = newEntry
+            s.mapOrder?.add(newEntry)
             return cell
         }
 
@@ -604,6 +628,7 @@ sealed class PhpValue : DynamoForeignValue {
                 return
             }
             ensureUnique()
+            val s = storage
             val stored = if (value is PhpArray) value.share() else value
             val m = promoteToMap()
             val existing = m[key]
@@ -615,7 +640,9 @@ sealed class PhpValue : DynamoForeignValue {
                     existing.value = stored
                 }
             } else {
-                m[key] = Entry(key, stored, null)
+                val newEntry = Entry(key, stored, null)
+                m[key] = newEntry
+                s.mapOrder?.add(newEntry)
             }
         }
 
@@ -650,7 +677,9 @@ sealed class PhpValue : DynamoForeignValue {
                     existing.value = stored
                 }
             } else {
-                m[key] = Entry(key, stored, null)
+                val newEntry = Entry(key, stored, null)
+                m[key] = newEntry
+                s.mapOrder?.add(newEntry)
             }
             if (index >= s.nextIntKey) {
                 s.nextIntKey = index + 1L
@@ -684,7 +713,15 @@ sealed class PhpValue : DynamoForeignValue {
                 return
             }
             val m = promoteToMap()
-            m[key] = Entry(key, currentVal, ref)
+            val existing = m[key]
+            if (existing != null) {
+                existing.value = currentVal
+                existing.refCell = ref
+            } else {
+                val newEntry = Entry(key, currentVal, ref)
+                m[key] = newEntry
+                s.mapOrder?.add(newEntry)
+            }
             if (key is IntKey && key.value >= s.nextIntKey) {
                 s.nextIntKey = key.value + 1L
             }
@@ -705,7 +742,9 @@ sealed class PhpValue : DynamoForeignValue {
             val m = promoteToMap()
             val key = IntKey(s.nextIntKey)
             s.nextIntKey++
-            m[key] = Entry(key, stored, null)
+            val newEntry = Entry(key, stored, null)
+            m[key] = newEntry
+            s.mapOrder?.add(newEntry)
             return key
         }
 
@@ -725,7 +764,9 @@ sealed class PhpValue : DynamoForeignValue {
             val m = promoteToMap()
             val key = IntKey(s.nextIntKey)
             s.nextIntKey++
-            m[key] = Entry(key, ref.get(), ref)
+            val newEntry = Entry(key, ref.get(), ref)
+            m[key] = newEntry
+            s.mapOrder?.add(newEntry)
             return key
         }
 
@@ -765,7 +806,9 @@ sealed class PhpValue : DynamoForeignValue {
                 existing.refCell!!.set(created)
                 return existing.refCell!!.get() as PhpArray
             }
-            m[key] = Entry(key, created, null)
+            val newEntry = Entry(key, created, null)
+            m[key] = newEntry
+            s.mapOrder?.add(newEntry)
             if (key is IntKey && key.value >= s.nextIntKey) {
                 s.nextIntKey = key.value + 1L
             }
@@ -785,6 +828,7 @@ sealed class PhpValue : DynamoForeignValue {
             val s = storage
             val m = promoteToMap()
             val removed = m.remove(key) ?: return null
+            s.mapOrder = null
             if (s.pointerIndex >= m.size && m.isNotEmpty()) {
                 s.pointerIndex = m.size
             } else if (m.isEmpty()) {
@@ -798,6 +842,7 @@ sealed class PhpValue : DynamoForeignValue {
             val s = storage
             s.map?.clear()
             s.map = null
+            s.mapOrder = null
             s.packed?.fill(null, 0, s.packedSize)
             s.packedRefs?.fill(null, 0, s.packedSize)
             s.packedSize = 0
@@ -820,6 +865,7 @@ sealed class PhpValue : DynamoForeignValue {
             }
             if (isSequentialPacked) {
                 s.map = null
+                s.mapOrder = null
                 val n = entries.size
                 if (n == 0) {
                     s.packed?.fill(null, 0, s.packedSize)
@@ -851,6 +897,7 @@ sealed class PhpValue : DynamoForeignValue {
                 s.packedRefs = null
                 s.packedSize = 0
             }
+            s.mapOrder = null
             m.clear()
             var nextIdx = 0L
             for ((k, v) in entries) {
@@ -956,22 +1003,23 @@ sealed class PhpValue : DynamoForeignValue {
                 return IntKey(idx.toLong()) to v
             }
             if (idx < 0 || idx >= m.size) return null
-            val entry = m.values.elementAt(idx)
+            val order = s.mapOrder ?: ArrayList(m.values).also { s.mapOrder = it }
+            val entry = order[idx]
             return entry.key to (entry.refCell?.get() ?: entry.value)
         }
 
         fun resetPointer(): PhpValue? {
-            storage.pointerIndex = 0
+            pointerIndex = 0
             return currentEntry()?.second
         }
 
         fun endPointer(): PhpValue? {
             val len = size
             if (len == 0) {
-                storage.pointerIndex = 0
+                pointerIndex = 0
                 return null
             }
-            storage.pointerIndex = len - 1
+            pointerIndex = len - 1
             return currentEntry()?.second
         }
 
@@ -979,7 +1027,7 @@ sealed class PhpValue : DynamoForeignValue {
             val len = size
             if (len == 0) return null
             if (storage.pointerIndex < len) {
-                storage.pointerIndex++
+                pointerIndex = storage.pointerIndex + 1
             }
             return currentEntry()?.second
         }
@@ -987,7 +1035,7 @@ sealed class PhpValue : DynamoForeignValue {
         fun prevPointer(): PhpValue? {
             if (isEmpty()) return null
             if (storage.pointerIndex >= 0) {
-                storage.pointerIndex--
+                pointerIndex = storage.pointerIndex - 1
             }
             return currentEntry()?.second
         }
@@ -1009,6 +1057,7 @@ sealed class PhpValue : DynamoForeignValue {
             }
             val lastKey = m.keys.last()
             val removed = m.remove(lastKey) ?: return null
+            s.mapOrder?.let { if (it.isNotEmpty()) it.removeAt(it.lastIndex) }
             if (lastKey is IntKey && lastKey.value + 1L == s.nextIntKey) {
                 var maxInt = -1L
                 for (k in m.keys) {
@@ -1060,6 +1109,7 @@ sealed class PhpValue : DynamoForeignValue {
             }
             m.clear()
             m.putAll(rebuilt)
+            s.mapOrder = null
             s.nextIntKey = nextIdx
             s.pointerIndex = 0
             return shiftedValue
@@ -1095,6 +1145,7 @@ sealed class PhpValue : DynamoForeignValue {
                 return newN
             }
             val existing = m.values.toList()
+            s.mapOrder = null
             m.clear()
             var nextIdx = 0L
             for (item in items) {
@@ -1217,7 +1268,7 @@ sealed class PhpValue : DynamoForeignValue {
                         packed = packed,
                         packedSize = n,
                         nextIntKey = n.toLong(),
-                        refCount = 1,
+                        refCount = AtomicInt(1),
                         pointerIndex = 0
                     )
                 )
@@ -1234,7 +1285,7 @@ sealed class PhpValue : DynamoForeignValue {
                         packed = packed,
                         packedSize = count,
                         nextIntKey = count.toLong(),
-                        refCount = 1,
+                        refCount = AtomicInt(1),
                         pointerIndex = 0
                     )
                 )
@@ -1342,7 +1393,10 @@ sealed class PhpValue : DynamoForeignValue {
             val self = this
             return object : DynamoCallable {
                 override fun call(receiver: Any?, vararg args: Any?): Any? {
-                    val ctx = self.context ?: PhpEngine().createContext()
+                    val ctx = (receiver as? PhpContext)
+                        ?: self.context
+                        ?: currentPhpContextOrNull()
+                        ?: throw IllegalStateException("Cannot invoke __invoke() on PhpObject(${self.classMeta.name}) without an active PhpContext")
                     val refs = if (args.isEmpty()) emptyList() else List(args.size) { i -> PhpLiteralCell(fromAny(args[i])) }
                     return ctx.callMethodCanonical(self, PhpProtocolNames.INVOKE, refs)
                 }
@@ -1509,13 +1563,35 @@ sealed class PhpValue : DynamoForeignValue {
         val boundThis: PhpObject? = null,
         val boundScope: PhpClassMeta? = null,
         val captures: MutableMap<String, PhpReference> = LinkedHashMap(),
+        val context: PhpContext? = null,
         val invoker: (PhpContext, List<PhpReference>) -> PhpValue
     ) : PhpValue(), DynamoCallable {
+        private var cachedFrameMetadata: PhpFrameMetadata? = null
+
+        fun frameMetadata(): PhpFrameMetadata {
+            cachedFrameMetadata?.let { return it }
+            val fnName = name ?: "{closure}"
+            val meta = PhpFrameMetadata(
+                canonicalId = PhpIdentifiers.toLowercaseAsciiIfNeeded(fnName),
+                originalClassName = boundScope?.originalClassName ?: "",
+                originalFunctionName = fnName,
+                originalNamespace = boundScope?.originalNamespace ?: "",
+                filePath = "",
+                callKind = if (boundThis != null) "->" else if (boundScope != null) "::" else ""
+            )
+            cachedFrameMetadata = meta
+            return meta
+        }
+
         fun invoke(ctx: PhpContext, args: List<PhpReference> = emptyList()): PhpValue =
             invoker(ctx, args)
 
         override fun call(receiver: Any?, vararg args: Any?): Any? {
-            val ctx = boundThis?.context ?: PhpEngine().createContext()
+            val ctx = (receiver as? PhpContext)
+                ?: boundThis?.context
+                ?: context
+                ?: currentPhpContextOrNull()
+                ?: throw IllegalStateException("Cannot invoke PhpClosure without an active PhpContext")
             val refs = if (args.isEmpty()) {
                 emptyList()
             } else {
@@ -1535,6 +1611,7 @@ sealed class PhpValue : DynamoForeignValue {
                 boundThis = newThis,
                 boundScope = newScope,
                 captures = captures,
+                context = newThis?.context ?: context,
                 invoker = invoker
             )
 

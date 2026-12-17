@@ -34,6 +34,23 @@ class KphpParsedTypeSpec(
         val normalizedKey: String = ""
     )
 
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is KphpParsedTypeSpec) return false
+        return rawSpec == other.rawSpec &&
+            isMixed == other.isMixed &&
+            allowsNull == other.allowsNull &&
+            alternatives == other.alternatives
+    }
+
+    override fun hashCode(): Int {
+        var result = rawSpec.hashCode()
+        result = 31 * result + isMixed.hashCode()
+        result = 31 * result + allowsNull.hashCode()
+        result = 31 * result + alternatives.hashCode()
+        return result
+    }
+
     companion object {
         val MIXED: KphpParsedTypeSpec = KphpParsedTypeSpec(
             rawSpec = "mixed",

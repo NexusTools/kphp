@@ -2,6 +2,8 @@ package com.nexustools.kphp.extensions.openssl
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.kphp.runtime.PhpExitSignal
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Pure-Kotlin ASN.1 DER / PEM X.509 certificate parser backing `openssl_x509_parse`.
@@ -100,7 +102,8 @@ object X509CertificateParser {
                 validToEpoch = parseAsn1TimeToEpoch(validToStr),
                 signatureAlg = sigAlgName
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             null
         }
     }

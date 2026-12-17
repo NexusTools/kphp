@@ -192,7 +192,7 @@ class PhpParser(
 
     private fun parseBlockStatement(): PhpBlockStmt {
         val lbrace = expect(PhpTokenType.LBRACE)
-        val stmts = parseStatementsUntil(PhpTokenType.RBRACE)
+        val stmts = parseStatementsUntil(TERM_RBRACE)
         val rbrace = expect(PhpTokenType.RBRACE)
         return PhpBlockStmt(stmts, lbrace.span.merge(rbrace.span))
     }
@@ -256,7 +256,7 @@ class PhpParser(
         expect(PhpTokenType.RPAREN)
         val returnType = if (match(PhpTokenType.COLON)) parseType() else null
         expect(PhpTokenType.LBRACE)
-        val body = parseStatementsUntil(PhpTokenType.RBRACE)
+        val body = parseStatementsUntil(TERM_RBRACE)
         val rbrace = expect(PhpTokenType.RBRACE)
         val startSpan = attrs.firstOrNull()?.span ?: fnTok.span
         return PhpFunctionDecl(
@@ -472,7 +472,7 @@ class PhpParser(
             val body: List<PhpStatement>?
             val endSpan: PhpSourceSpan
             if (match(PhpTokenType.LBRACE)) {
-                body = parseStatementsUntil(PhpTokenType.RBRACE)
+                body = parseStatementsUntil(TERM_RBRACE)
                 endSpan = expect(PhpTokenType.RBRACE).span
             } else {
                 body = null
@@ -557,7 +557,7 @@ class PhpParser(
                     hookEnd = expectStatementEnd()
                 }
                 match(PhpTokenType.LBRACE) -> {
-                    body = parseStatementsUntil(PhpTokenType.RBRACE)
+                    body = parseStatementsUntil(TERM_RBRACE)
                     hookEnd = expect(PhpTokenType.RBRACE).span
                 }
                 else -> {
@@ -709,11 +709,7 @@ class PhpParser(
         expect(PhpTokenType.RPAREN)
 
         if (match(PhpTokenType.COLON)) {
-            val thenStmts = parseStatementsUntil(
-                PhpTokenType.KW_ELSEIF,
-                PhpTokenType.KW_ELSE,
-                PhpTokenType.KW_ENDIF
-            )
+            val thenStmts = parseStatementsUntil(TERM_IF_BODY)
             val elseIfs = mutableListOf<PhpElseIfNode>()
             while (check(PhpTokenType.KW_ELSEIF)) {
                 val eiTok = advance()
@@ -721,16 +717,12 @@ class PhpParser(
                 val eiCond = parseExpression()
                 expect(PhpTokenType.RPAREN)
                 expect(PhpTokenType.COLON)
-                val eiBody = parseStatementsUntil(
-                    PhpTokenType.KW_ELSEIF,
-                    PhpTokenType.KW_ELSE,
-                    PhpTokenType.KW_ENDIF
-                )
+                val eiBody = parseStatementsUntil(TERM_IF_BODY)
                 elseIfs.add(PhpElseIfNode(eiCond, eiBody, eiTok.span.merge(eiBody.lastOrNull()?.span ?: eiCond.span)))
             }
             val elseStmts = if (match(PhpTokenType.KW_ELSE)) {
                 expect(PhpTokenType.COLON)
-                parseStatementsUntil(PhpTokenType.KW_ENDIF)
+                parseStatementsUntil(TERM_KW_ENDIF)
             } else {
                 null
             }
@@ -781,7 +773,7 @@ class PhpParser(
         val cond = parseExpression()
         expect(PhpTokenType.RPAREN)
         if (match(PhpTokenType.COLON)) {
-            val body = parseStatementsUntil(PhpTokenType.KW_ENDWHILE)
+            val body = parseStatementsUntil(TERM_KW_ENDWHILE)
             val endTok = expect(PhpTokenType.KW_ENDWHILE)
             val endSpan = expectStatementEnd()
             return PhpWhileStmt(cond, body, isAlternateSyntax = true, span = whileTok.span.merge(endTok.span).merge(endSpan))
@@ -811,7 +803,7 @@ class PhpParser(
         val update = parseCommaExpressionList(PhpTokenType.RPAREN)
         expect(PhpTokenType.RPAREN)
         if (match(PhpTokenType.COLON)) {
-            val body = parseStatementsUntil(PhpTokenType.KW_ENDFOR)
+            val body = parseStatementsUntil(TERM_KW_ENDFOR)
             val endTok = expect(PhpTokenType.KW_ENDFOR)
             val endSpan = expectStatementEnd()
             return PhpForStmt(init, cond, update, body, isAlternateSyntax = true, span = forTok.span.merge(endTok.span).merge(endSpan))
@@ -842,7 +834,7 @@ class PhpParser(
         }
         expect(PhpTokenType.RPAREN)
         if (match(PhpTokenType.COLON)) {
-            val body = parseStatementsUntil(PhpTokenType.KW_ENDFOREACH)
+            val body = parseStatementsUntil(TERM_KW_ENDFOREACH)
             val endTok = expect(PhpTokenType.KW_ENDFOREACH)
             val endSpan = expectStatementEnd()
             return PhpForeachStmt(
@@ -895,11 +887,8 @@ class PhpParser(
             if (!match(PhpTokenType.COLON)) {
                 expect(PhpTokenType.SEMICOLON)
             }
-            val caseStmts = parseStatementsUntil(
-                PhpTokenType.KW_CASE,
-                PhpTokenType.KW_DEFAULT,
-                endToken
-            )
+            val caseMask = TERM_KW_CASE or TERM_KW_DEFAULT or (if (isAlternate) TERM_KW_ENDSWITCH else TERM_RBRACE)
+            val caseStmts = parseStatementsUntil(caseMask)
             cases.add(
                 PhpSwitchCaseNode(
                     condition = condition,
@@ -942,7 +931,7 @@ class PhpParser(
     private fun parseTryStatement(): PhpTryStmt {
         val tryTok = expect(PhpTokenType.KW_TRY)
         expect(PhpTokenType.LBRACE)
-        val tryBody = parseStatementsUntil(PhpTokenType.KW_CATCH, PhpTokenType.KW_FINALLY, PhpTokenType.RBRACE)
+        val tryBody = parseStatementsUntil(TERM_TRY_BODY)
         val rbrace = expect(PhpTokenType.RBRACE)
         var lastSpan = rbrace.span
 
@@ -957,7 +946,7 @@ class PhpParser(
             val varName = if (check(PhpTokenType.VARIABLE)) advance().value else null
             expect(PhpTokenType.RPAREN)
             expect(PhpTokenType.LBRACE)
-            val cBody = parseStatementsUntil(PhpTokenType.RBRACE)
+            val cBody = parseStatementsUntil(TERM_RBRACE)
             val cEnd = expect(PhpTokenType.RBRACE)
             lastSpan = cEnd.span
             catches.add(PhpCatchClauseNode(types, varName, cBody, cTok.span.merge(cEnd.span)))
@@ -965,7 +954,7 @@ class PhpParser(
 
         val finallyStmts = if (match(PhpTokenType.KW_FINALLY)) {
             expect(PhpTokenType.LBRACE)
-            val fBody = parseStatementsUntil(PhpTokenType.RBRACE)
+            val fBody = parseStatementsUntil(TERM_RBRACE)
             lastSpan = expect(PhpTokenType.RBRACE).span
             fBody
         } else {
@@ -999,14 +988,14 @@ class PhpParser(
 
         return when {
             match(PhpTokenType.COLON) -> {
-                val body = parseStatementsUntil(PhpTokenType.KW_ENDDECLARE)
+                val body = parseStatementsUntil(TERM_KW_ENDDECLARE)
                 val endTok = expect(PhpTokenType.KW_ENDDECLARE)
                 val endSpan = expectStatementEnd()
                 PhpDeclareStmt(directives, body, isAlternateSyntax = true, span = declTok.span.merge(endTok.span).merge(endSpan))
             }
             check(PhpTokenType.LBRACE) -> {
                 expect(PhpTokenType.LBRACE)
-                val body = parseStatementsUntil(PhpTokenType.RBRACE)
+                val body = parseStatementsUntil(TERM_RBRACE)
                 val rbrace = expect(PhpTokenType.RBRACE)
                 PhpDeclareStmt(directives, body, isAlternateSyntax = false, span = declTok.span.merge(rbrace.span))
             }
@@ -1052,21 +1041,25 @@ class PhpParser(
 
     private fun parseSingleOrBracedBody(): List<PhpStatement> {
         if (match(PhpTokenType.LBRACE)) {
-            val stmts = parseStatementsUntil(PhpTokenType.RBRACE)
+            val stmts = parseStatementsUntil(TERM_RBRACE)
             expect(PhpTokenType.RBRACE)
             return stmts
+        }
+        if (match(PhpTokenType.SEMICOLON)) {
+            return emptyList()
         }
         val stmt = parseStatement() ?: return emptyList()
         return listOf(stmt)
     }
 
-    private fun parseStatementsUntil(vararg terminators: PhpTokenType): List<PhpStatement> {
+    private fun parseStatementsUntil(terminatorMask: Long): List<PhpStatement> {
         val stmts = mutableListOf<PhpStatement>()
-        while (!check(PhpTokenType.EOF) && terminators.none { check(it) }) {
+        while (true) {
             while (match(PhpTokenType.OPEN_TAG) || match(PhpTokenType.CLOSE_TAG) || match(PhpTokenType.SEMICOLON)) {
                 // Skip tags/empty statements
             }
-            if (check(PhpTokenType.EOF) || terminators.none { check(it) }.not()) break
+            val curType = peek().type
+            if (curType == PhpTokenType.EOF || (terminatorBit(curType) and terminatorMask) != 0L) break
             val stmt = parseStatement()
             if (stmt != null) stmts.add(stmt)
         }
@@ -1259,11 +1252,14 @@ class PhpParser(
         while (true) {
             left = parsePostfix(left)
             val op = peek()
-            val bp = infixBindingPower(op.type) ?: break
-            if (bp.first < minBp) break
+            val bp = infixBindingPower(op.type)
+            if (bp < 0) break
+            val leftBp = bp ushr 16
+            if (leftBp < minBp) break
+            val rightBp = bp and 0xFFFF
 
             left = when (op.type) {
-                PhpTokenType.QUESTION -> parseTernaryInfix(left, bp.second)
+                PhpTokenType.QUESTION -> parseTernaryInfix(left, rightBp)
                 PhpTokenType.KW_INSTANCEOF -> {
                     advance()
                     val classRef = parseInstanceofTarget()
@@ -1271,17 +1267,17 @@ class PhpParser(
                 }
                 PhpTokenType.PIPE_OP -> {
                     advance()
-                    val right = parseExpression(bp.second)
+                    val right = parseExpression(rightBp)
                     PhpPipeExpr(left, right, left.span.merge(right.span))
                 }
                 PhpTokenType.ASSIGN -> {
                     advance()
                     val target = normalizeAssignableTarget(left)
                     if (match(PhpTokenType.AMP)) {
-                        val right = parseExpression(bp.second)
+                        val right = parseExpression(rightBp)
                         PhpAssignRefExpr(target, right, target.span.merge(right.span))
                     } else {
-                        val right = parseExpression(bp.second)
+                        val right = parseExpression(rightBp)
                         PhpAssignExpr(target, right, target.span.merge(right.span))
                     }
                 }
@@ -1291,7 +1287,7 @@ class PhpParser(
                 PhpTokenType.CARET_ASSIGN, PhpTokenType.SHIFT_LEFT_ASSIGN, PhpTokenType.SHIFT_RIGHT_ASSIGN,
                 PhpTokenType.COALESCE_ASSIGN -> {
                     val opTok = advance()
-                    val right = parseExpression(bp.second)
+                    val right = parseExpression(rightBp)
                     PhpCompoundAssignExpr(left, opTok.lexeme, right, left.span.merge(right.span))
                 }
                 else -> {
@@ -1301,7 +1297,7 @@ class PhpParser(
                     } else {
                         opTok.lexeme
                     }
-                    val right = parseExpression(bp.second)
+                    val right = parseExpression(rightBp)
                     PhpBinaryExpr(left, opName, right, left.span.merge(right.span))
                 }
             }
@@ -1355,7 +1351,8 @@ class PhpParser(
                 PhpVariableExpr(tok.value, tok.span)
             }
             PhpTokenType.DOLLAR -> parseVariableVariable()
-            PhpTokenType.NS_SEPARATOR, PhpTokenType.IDENT, PhpTokenType.KW_STATIC, PhpTokenType.KW_NAMESPACE -> {
+            PhpTokenType.NS_SEPARATOR, PhpTokenType.IDENT, PhpTokenType.KW_STATIC,
+            PhpTokenType.KW_NAMESPACE, PhpTokenType.KW_ENUM -> {
                 parseNameOrBooleanOrNull()
             }
             PhpTokenType.LBRACKET -> parseShortArray()
@@ -1787,7 +1784,8 @@ class PhpParser(
                 PhpVariableExpr(tok.value, tok.span)
             }
             PhpTokenType.DOLLAR -> parseVariableVariable()
-            PhpTokenType.NS_SEPARATOR, PhpTokenType.IDENT, PhpTokenType.KW_STATIC, PhpTokenType.KW_NAMESPACE -> {
+            PhpTokenType.NS_SEPARATOR, PhpTokenType.IDENT, PhpTokenType.KW_STATIC,
+            PhpTokenType.KW_NAMESPACE, PhpTokenType.KW_ENUM -> {
                 parseNameOrBooleanOrNull()
             }
             else -> throw PhpParseException("Expected class name or expression", tok.span)
@@ -1818,7 +1816,7 @@ class PhpParser(
         }
         val returnType = if (match(PhpTokenType.COLON)) parseType() else null
         expect(PhpTokenType.LBRACE)
-        val body = parseStatementsUntil(PhpTokenType.RBRACE)
+        val body = parseStatementsUntil(TERM_RBRACE)
         val rbrace = expect(PhpTokenType.RBRACE)
         return PhpClosureExpr(params, uses, returnType, body, isStatic, byRef, attrs, startSpan.merge(rbrace.span))
     }
@@ -2155,32 +2153,49 @@ class PhpParser(
         throw PhpParseException("Expected identifier, found '${tok.lexeme}' (${tok.type})", tok.span)
     }
 
-    private fun infixBindingPower(type: PhpTokenType): Pair<Int, Int>? = when (type) {
-        PhpTokenType.KW_OR -> 10 to 11
-        PhpTokenType.KW_XOR -> 20 to 21
-        PhpTokenType.KW_AND -> 30 to 31
+    private fun infixBindingPower(type: PhpTokenType): Int = when (type) {
+        PhpTokenType.KW_OR -> (10 shl 16) or 11
+        PhpTokenType.KW_XOR -> (20 shl 16) or 21
+        PhpTokenType.KW_AND -> (30 shl 16) or 31
         PhpTokenType.ASSIGN, PhpTokenType.PLUS_ASSIGN, PhpTokenType.MINUS_ASSIGN,
         PhpTokenType.STAR_ASSIGN, PhpTokenType.SLASH_ASSIGN, PhpTokenType.PERCENT_ASSIGN,
         PhpTokenType.POW_ASSIGN, PhpTokenType.DOT_ASSIGN, PhpTokenType.AMP_ASSIGN,
         PhpTokenType.PIPE_ASSIGN, PhpTokenType.CARET_ASSIGN, PhpTokenType.SHIFT_LEFT_ASSIGN,
-        PhpTokenType.SHIFT_RIGHT_ASSIGN, PhpTokenType.COALESCE_ASSIGN -> 50 to 49
-        PhpTokenType.QUESTION -> 60 to 60
-        PhpTokenType.COALESCE -> 70 to 69
-        PhpTokenType.PIPE_PIPE -> 80 to 81
-        PhpTokenType.AMP_AMP -> 90 to 91
-        PhpTokenType.PIPE -> 100 to 101
-        PhpTokenType.CARET -> 110 to 111
-        PhpTokenType.AMP -> 120 to 121
+        PhpTokenType.SHIFT_RIGHT_ASSIGN, PhpTokenType.COALESCE_ASSIGN -> (50 shl 16) or 49
+        PhpTokenType.QUESTION -> (60 shl 16) or 60
+        PhpTokenType.COALESCE -> (70 shl 16) or 69
+        PhpTokenType.PIPE_PIPE -> (80 shl 16) or 81
+        PhpTokenType.AMP_AMP -> (90 shl 16) or 91
+        PhpTokenType.PIPE -> (100 shl 16) or 101
+        PhpTokenType.CARET -> (110 shl 16) or 111
+        PhpTokenType.AMP -> (120 shl 16) or 121
         PhpTokenType.EQ, PhpTokenType.NEQ, PhpTokenType.IDENTICAL,
-        PhpTokenType.NOT_IDENTICAL, PhpTokenType.SPACESHIP -> 130 to 131
-        PhpTokenType.LT, PhpTokenType.LTE, PhpTokenType.GT, PhpTokenType.GTE -> 140 to 141
-        PhpTokenType.PIPE_OP -> 150 to 151
-        PhpTokenType.SHIFT_LEFT, PhpTokenType.SHIFT_RIGHT -> 160 to 161
-        PhpTokenType.PLUS, PhpTokenType.MINUS, PhpTokenType.DOT -> 170 to 171
-        PhpTokenType.STAR, PhpTokenType.SLASH, PhpTokenType.PERCENT -> 180 to 181
-        PhpTokenType.KW_INSTANCEOF -> 195 to 196
-        PhpTokenType.POW -> 210 to 209
-        else -> null
+        PhpTokenType.NOT_IDENTICAL, PhpTokenType.SPACESHIP -> (130 shl 16) or 131
+        PhpTokenType.LT, PhpTokenType.LTE, PhpTokenType.GT, PhpTokenType.GTE -> (140 shl 16) or 141
+        PhpTokenType.PIPE_OP -> (150 shl 16) or 151
+        PhpTokenType.SHIFT_LEFT, PhpTokenType.SHIFT_RIGHT -> (160 shl 16) or 161
+        PhpTokenType.PLUS, PhpTokenType.MINUS, PhpTokenType.DOT -> (170 shl 16) or 171
+        PhpTokenType.STAR, PhpTokenType.SLASH, PhpTokenType.PERCENT -> (180 shl 16) or 181
+        PhpTokenType.KW_INSTANCEOF -> (195 shl 16) or 196
+        PhpTokenType.POW -> (210 shl 16) or 209
+        else -> -1
+    }
+
+    private fun terminatorBit(type: PhpTokenType): Long = when (type) {
+        PhpTokenType.RBRACE -> TERM_RBRACE
+        PhpTokenType.KW_ELSEIF -> TERM_KW_ELSEIF
+        PhpTokenType.KW_ELSE -> TERM_KW_ELSE
+        PhpTokenType.KW_ENDIF -> TERM_KW_ENDIF
+        PhpTokenType.KW_ENDWHILE -> TERM_KW_ENDWHILE
+        PhpTokenType.KW_ENDFOR -> TERM_KW_ENDFOR
+        PhpTokenType.KW_ENDFOREACH -> TERM_KW_ENDFOREACH
+        PhpTokenType.KW_CASE -> TERM_KW_CASE
+        PhpTokenType.KW_DEFAULT -> TERM_KW_DEFAULT
+        PhpTokenType.KW_ENDSWITCH -> TERM_KW_ENDSWITCH
+        PhpTokenType.KW_CATCH -> TERM_KW_CATCH
+        PhpTokenType.KW_FINALLY -> TERM_KW_FINALLY
+        PhpTokenType.KW_ENDDECLARE -> TERM_KW_ENDDECLARE
+        else -> 0L
     }
 
     private fun isStatementEnd(): Boolean =
@@ -2225,5 +2240,23 @@ class PhpParser(
             throw PhpParseException("Expected $type, found '${tok.lexeme}' (${tok.type})", tok.span)
         }
         return advance()
+    }
+
+    private companion object {
+        private const val TERM_RBRACE: Long = 1L shl 0
+        private const val TERM_KW_ELSEIF: Long = 1L shl 1
+        private const val TERM_KW_ELSE: Long = 1L shl 2
+        private const val TERM_KW_ENDIF: Long = 1L shl 3
+        private const val TERM_KW_ENDWHILE: Long = 1L shl 4
+        private const val TERM_KW_ENDFOR: Long = 1L shl 5
+        private const val TERM_KW_ENDFOREACH: Long = 1L shl 6
+        private const val TERM_KW_CASE: Long = 1L shl 7
+        private const val TERM_KW_DEFAULT: Long = 1L shl 8
+        private const val TERM_KW_ENDSWITCH: Long = 1L shl 9
+        private const val TERM_KW_CATCH: Long = 1L shl 10
+        private const val TERM_KW_FINALLY: Long = 1L shl 11
+        private const val TERM_KW_ENDDECLARE: Long = 1L shl 12
+        private const val TERM_IF_BODY: Long = TERM_KW_ELSEIF or TERM_KW_ELSE or TERM_KW_ENDIF
+        private const val TERM_TRY_BODY: Long = TERM_KW_CATCH or TERM_KW_FINALLY or TERM_RBRACE
     }
 }

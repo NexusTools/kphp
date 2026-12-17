@@ -200,15 +200,13 @@ object JsonCodec {
 
     private fun throwJsonException(ctx: PhpContext, code: Int): PhpThrowable {
         val msg = errorMessageFor(code)
-        val cls = ctx.tryResolveClass("jsonexception")
-        return if (cls != null) {
-            val exc = PhpValue.PhpObject(cls, ctx)
-            exc.writePropertyRaw("message", PhpValue.PhpString.fromString(msg))
-            exc.writePropertyRaw("code", PhpValue.PhpInt(code.toLong()))
-            com.nexustools.kphp.runtime.PhpException(msg, code.toLong(), ctx.currentFile, ctx.currentLine, ctx.getPhpBacktrace())
-        } else {
-            com.nexustools.kphp.runtime.PhpException(msg, code.toLong(), ctx.currentFile, ctx.currentLine, ctx.getPhpBacktrace())
-        }
+        return JsonException(
+            message = msg,
+            phpCode = code.toLong(),
+            phpFile = ctx.currentFile,
+            phpLine = ctx.currentLine,
+            phpTrace = ctx.getPhpBacktrace()
+        )
     }
 
     private class EncodeState(

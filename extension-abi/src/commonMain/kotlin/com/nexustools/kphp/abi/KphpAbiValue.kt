@@ -68,4 +68,50 @@ sealed class KphpAbiValue {
         is Bytes -> value.copyOf()
         else -> asString().encodeToByteArray()
     }
+
+    companion object {
+        /**
+         * Returns true when [bytes] forms strictly valid UTF-8 with no overlong,
+         * surrogate, truncated, or invalid lead/continuation byte sequences.
+         */
+        fun isValidUtf8(bytes: ByteArray): Boolean {
+            var i = 0
+            val n = bytes.size
+            while (i < n) {
+                val b0 = bytes[i].toInt() and 0xFF
+                if (b0 < 0x80) {
+                    i++
+                    continue
+                }
+                val expectedBytes: Int
+                var codePoint: Int
+                when {
+                    (b0 and 0xE0) == 0xC0 -> {
+                        expectedBytes = 2
+                        codePoint = b0 and 0x1F
+                        if (codePoint < 2) return false
+                    }
+                    (b0 and 0xF0) == 0xE0 -> {
+                        expectedBytes = 3
+                        codePoint = b0 and 0x0F
+                    }
+                    (b0 and 0xF8) == 0xF0 -> {
+                        expectedBytes = 4
+                        codePoint = b0 and 0x07
+                    }
+                    else -> return false
+                }
+                if (i + expectedBytes > n) return false
+                for (j in 1 until expectedBytes) {
+                    val bx = bytes[i + j].toInt() and 0xFF
+                    if ((bx and 0xC0) != 0x80) return false
+                    codePoint = (codePoint shl 6) or (bx and 0x3F)
+                }
+                if (expectedBytes == 3 && (codePoint < 0x800 || codePoint in 0xD800..0xDFFF)) return false
+                if (expectedBytes == 4 && (codePoint < 0x10000 || codePoint > 0x10FFFF)) return false
+                i += expectedBytes
+            }
+            return true
+        }
+    }
 }

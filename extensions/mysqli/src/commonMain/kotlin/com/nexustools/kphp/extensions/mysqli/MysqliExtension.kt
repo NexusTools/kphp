@@ -10,10 +10,12 @@ import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpException
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -23,6 +25,7 @@ import com.nexustools.kphp.runtime.PhpPropertyMeta
 import com.nexustools.kphp.runtime.PhpReference
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `mysqli` extension backed by `knode:extensions:mysql` (`MysqlConnection` / `MysqlPreparedStatement`).
@@ -66,18 +69,43 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -89,13 +117,16 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -233,9 +264,10 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     val st = self?.nativeData as? MysqliStmtState ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val p = st.prepared ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     try {
-                        MysqliSyncBridge.awaitPromise(p.reset(), st.connState.queryTimeoutMs)
+                        KphpAsyncBridge.awaitPromise(p.reset(), st.connState.queryTimeoutMs)
                         PhpValue.PhpBool.TRUE
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         PhpValue.PhpBool.FALSE
                     }
                 },
@@ -244,8 +276,9 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     st.closed = true
                     st.prepared?.let { p ->
                         try {
-                            MysqliSyncBridge.awaitPromise(p.close(), 5_000L)
-                        } catch (_: Throwable) {
+                            KphpAsyncBridge.awaitPromise(p.close(), 5_000L)
+                        } catch (t: Throwable) {
+                            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         }
                     }
                     PhpValue.PhpBool.TRUE
@@ -305,6 +338,28 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     val res = executeQuery(ctx, obj, sql)
                     PhpValue.PhpBool.of(res !is PhpValue.PhpBool || res.value)
                 },
+                "multi_query" to PhpMethodMeta("multi_query", PhpVisibility.PUBLIC) { ctx, self, args ->
+                    val obj = self ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    val sql = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
+                    PhpValue.PhpBool.of(executeMultiQuery(ctx, obj, sql))
+                },
+                "more_results" to PhpMethodMeta("more_results", PhpVisibility.PUBLIC) { _, self, _ ->
+                    val st = ensureConnState(self) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    PhpValue.PhpBool.of(st.pendingMultiResults.isNotEmpty())
+                },
+                "next_result" to PhpMethodMeta("next_result", PhpVisibility.PUBLIC) { _, self, _ ->
+                    val obj = self ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    val st = ensureConnState(obj) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    PhpValue.PhpBool.of(advanceNextResult(obj, st))
+                },
+                "store_result" to PhpMethodMeta("store_result", PhpVisibility.PUBLIC) { ctx, self, _ ->
+                    val st = ensureConnState(self) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    consumeCurrentResult(ctx, st)
+                },
+                "use_result" to PhpMethodMeta("use_result", PhpVisibility.PUBLIC) { ctx, self, _ ->
+                    val st = ensureConnState(self) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
+                    consumeCurrentResult(ctx, st)
+                },
                 "prepare" to PhpMethodMeta("prepare", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val obj = self ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val st = ensureConnState(obj) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
@@ -331,10 +386,11 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     val conn = st.connection ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val db = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     try {
-                        MysqliSyncBridge.awaitPromise(conn.selectDatabase(db), st.queryTimeoutMs)
+                        KphpAsyncBridge.awaitPromise(conn.selectDatabase(db), st.queryTimeoutMs)
                         clearError(obj, st)
                         PhpValue.PhpBool.TRUE
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         recordError(ctx, obj, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -345,11 +401,12 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     val conn = st.connection ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val cs = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.fromString("utf8mb4")).toPhpString(ctx)
                     try {
-                        MysqliSyncBridge.awaitPromise(conn.query("SET NAMES '${escapeMysqlString(cs)}'"), st.queryTimeoutMs)
+                        KphpAsyncBridge.awaitPromise(conn.query("SET NAMES '${escapeMysqlString(cs)}'"), st.queryTimeoutMs)
                         st.charset = cs
                         clearError(obj, st)
                         PhpValue.PhpBool.TRUE
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         recordError(ctx, obj, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -362,9 +419,10 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                     val st = ensureConnState(self) ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val conn = st.connection ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     try {
-                        MysqliSyncBridge.awaitPromise(conn.ping(), st.queryTimeoutMs)
+                        KphpAsyncBridge.awaitPromise(conn.ping(), st.queryTimeoutMs)
                         PhpValue.PhpBool.TRUE
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         PhpValue.PhpBool.FALSE
                     }
                 },
@@ -650,8 +708,30 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             PhpValue.PhpBool.TRUE
         })
 
-        registerFunction("mysqli_more_results", PhpFunction("mysqli_more_results") { _, _ -> PhpValue.PhpBool.FALSE })
-        registerFunction("mysqli_next_result", PhpFunction("mysqli_next_result") { _, _ -> PhpValue.PhpBool.FALSE })
+        registerFunction("mysqli_multi_query", PhpFunction("mysqli_multi_query") { ctx, args ->
+            val obj = args.getOrNull(0)?.get() as? PhpValue.PhpObject ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            ctx.callMethod(obj, "multi_query", args.drop(1))
+        })
+        registerFunction("mysqli_more_results", PhpFunction("mysqli_more_results") { _, args ->
+            val obj = args.getOrNull(0)?.get() as? PhpValue.PhpObject ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            val st = ensureConnState(obj) ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            PhpValue.PhpBool.of(st.pendingMultiResults.isNotEmpty())
+        })
+        registerFunction("mysqli_next_result", PhpFunction("mysqli_next_result") { _, args ->
+            val obj = args.getOrNull(0)?.get() as? PhpValue.PhpObject ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            val st = ensureConnState(obj) ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            PhpValue.PhpBool.of(advanceNextResult(obj, st))
+        })
+        registerFunction("mysqli_store_result", PhpFunction("mysqli_store_result") { ctx, args ->
+            val obj = args.getOrNull(0)?.get() as? PhpValue.PhpObject ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            val st = ensureConnState(obj) ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            consumeCurrentResult(ctx, st)
+        })
+        registerFunction("mysqli_use_result", PhpFunction("mysqli_use_result") { ctx, args ->
+            val obj = args.getOrNull(0)?.get() as? PhpValue.PhpObject ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            val st = ensureConnState(obj) ?: return@PhpFunction PhpValue.PhpBool.FALSE
+            consumeCurrentResult(ctx, st)
+        })
         registerFunction("mysqli_get_server_info", PhpFunction("mysqli_get_server_info") { _, args ->
             val st = ensureConnState(args.getOrNull(0)?.get() as? PhpValue.PhpObject)
             PhpValue.PhpString.fromString(st?.connection?.serverVersion?.ifEmpty { "8.4.0-knode" } ?: "8.4.0-knode")
@@ -699,7 +779,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
         )
         val conn = MysqlConnection(opts)
         return try {
-            MysqliSyncBridge.awaitPromise(conn.connect(), st.connectTimeoutMs)
+            KphpAsyncBridge.awaitPromise(conn.connect(), st.connectTimeoutMs)
             st.connection = conn
             st.host = rawHost
             st.port = port
@@ -718,6 +798,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             ctx.registerCleanup { closeConnState(st) }
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             val msg = t.message ?: "Connection failed"
             val code = (t as? MysqlException)?.errorCode?.takeIf { it != 0 } ?: 2002
             st.connectError = msg
@@ -739,7 +820,10 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
         val st = ensureConnState(obj) ?: return PhpValue.PhpBool.FALSE
         val conn = st.connection ?: return PhpValue.PhpBool.FALSE
         return try {
-            val rs = MysqliSyncBridge.awaitPromise(conn.query(sql), st.queryTimeoutMs)
+            val rs = KphpAsyncBridge.awaitPromise(conn.query(sql), st.queryTimeoutMs)
+            st.pendingMultiResults.clear()
+            st.pendingMultiResults.addAll(rs.moreResults)
+            st.currentMultiResult = rs
             syncConnMetrics(obj, st, rs)
             if (rs.columns.isNotEmpty()) {
                 createResultObject(ctx, rs)
@@ -747,9 +831,43 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
                 PhpValue.PhpBool.TRUE
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             recordError(ctx, obj, st, t)
             PhpValue.PhpBool.FALSE
         }
+    }
+
+    private fun executeMultiQuery(ctx: PhpContext, obj: PhpValue.PhpObject, sql: String): Boolean {
+        val st = ensureConnState(obj) ?: return false
+        val conn = st.connection ?: return false
+        return try {
+            val rs = KphpAsyncBridge.awaitPromise(conn.query(sql), st.queryTimeoutMs)
+            st.pendingMultiResults.clear()
+            st.pendingMultiResults.addAll(rs.moreResults)
+            st.currentMultiResult = rs
+            syncConnMetrics(obj, st, rs)
+            true
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+            recordError(ctx, obj, st, t)
+            false
+        }
+    }
+
+    private fun advanceNextResult(obj: PhpValue.PhpObject, st: MysqliConnState): Boolean {
+        val next = st.pendingMultiResults.removeFirstOrNull() ?: run {
+            st.currentMultiResult = null
+            return false
+        }
+        st.currentMultiResult = next
+        syncConnMetrics(obj, st, next)
+        return true
+    }
+
+    private fun consumeCurrentResult(ctx: PhpContext, st: MysqliConnState): PhpValue {
+        val rs = st.currentMultiResult ?: return PhpValue.PhpBool.FALSE
+        st.currentMultiResult = null
+        return if (rs.columns.isNotEmpty()) createResultObject(ctx, rs) else PhpValue.PhpBool.FALSE
     }
 
     private fun createStmtObject(ctx: PhpContext, connState: MysqliConnState): PhpValue.PhpObject =
@@ -758,7 +876,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
     private fun stmtPrepare(ctx: PhpContext, stmtObj: PhpValue.PhpObject, st: MysqliStmtState, sql: String): Boolean {
         val conn = st.connState.connection ?: return false
         return try {
-            val prep = MysqliSyncBridge.awaitPromise(conn.prepare(sql), st.connState.queryTimeoutMs)
+            val prep = KphpAsyncBridge.awaitPromise(conn.prepare(sql), st.connState.queryTimeoutMs)
             st.prepared = prep
             st.error = ""
             st.errno = 0
@@ -767,6 +885,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             stmtObj.writePropertyRaw("errno", PhpValue.PhpInt(0L))
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             val msg = t.message ?: "Prepare failed"
             val code = (t as? MysqlException)?.errorCode?.takeIf { it != 0 } ?: 1064
             st.error = msg
@@ -795,7 +914,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             }
         }
         return try {
-            val rs = MysqliSyncBridge.awaitPromise(prep.execute(params), st.connState.queryTimeoutMs)
+            val rs = KphpAsyncBridge.awaitPromise(prep.execute(params), st.connState.queryTimeoutMs)
             st.lastResultSet = rs
             st.resultRowCursor = 0
             st.affectedRows = rs.affectedRows
@@ -812,6 +931,7 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
             stmtObj.writePropertyRaw("errno", PhpValue.PhpInt(0L))
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             val msg = t.message ?: "Execute failed"
             val code = (t as? MysqlException)?.errorCode?.takeIf { it != 0 } ?: 1064
             st.error = msg
@@ -827,11 +947,12 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
         val st = ensureConnState(obj) ?: return PhpValue.PhpBool.FALSE
         val conn = st.connection ?: return PhpValue.PhpBool.FALSE
         return try {
-            MysqliSyncBridge.awaitPromise(conn.query(sql), st.queryTimeoutMs)
+            KphpAsyncBridge.awaitPromise(conn.query(sql), st.queryTimeoutMs)
             st.inTransaction = inTx
             if (obj != null) clearError(obj, st)
             PhpValue.PhpBool.TRUE
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             if (obj != null) recordError(ctx, obj, st, t)
             PhpValue.PhpBool.FALSE
         }
@@ -1014,12 +1135,17 @@ class MysqliExtension : PhpExtension(), KphpExtensionProvider {
     private fun closeConnState(st: MysqliConnState) {
         val conn = st.connection ?: return
         st.connection = null
+        st.pendingMultiResults.clear()
+        st.currentMultiResult = null
         try {
-            MysqliSyncBridge.awaitPromise(conn.end(), 2_000L)
-        } catch (_: Throwable) {
+            KphpAsyncBridge.awaitPromise(conn.end(), 2_000L)
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+        } finally {
             try {
-                MysqliSyncBridge.awaitPromise(conn.destroy(), 500L)
-            } catch (_: Throwable) {
+                KphpAsyncBridge.awaitPromise(conn.destroy(), 500L)
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             }
         }
     }

@@ -27,7 +27,8 @@ class PhpCompilationResult(
     val entryFilePath: String = "<inline>",
     val options: KphpCompilerOptions = KphpCompilerOptions(),
     private val dynamicFileExecutor: ((PhpContext, String) -> PhpValue)? = null,
-    private val dynamicCodeExecutor: ((PhpContext, String, String) -> PhpValue)? = null
+    private val dynamicCodeExecutor: ((PhpContext, String, String) -> PhpValue)? = null,
+    private val onClose: (() -> Unit)? = null
 ) : AutoCloseable {
     val tier: DynamoExecutionTier
         get() = compiledModule.tier
@@ -70,10 +71,13 @@ class PhpCompilationResult(
         ctx.executionDepth++
         val isTopLevel = ctx.executionDepth == 1
         val savedScopeDepth = ctx.scopeStack.size
+        val savedFrameDepth = ctx.frameDepth
         return try {
             val raw = compiledModule.executeTopLevelInit()
             activeHooks?.toPhpValue(raw) ?: PhpValue.fromAny(raw)
         } catch (exitSignal: PhpExitSignal) {
+            ctx.recordExit(exitSignal)
+            if (!isTopLevel) throw exitSignal
             exitSignal.status
         } catch (de: DynamoException) {
             handleRuntimeException(ctx, de, isTopLevel)
@@ -82,6 +86,9 @@ class PhpCompilationResult(
         } finally {
             while (ctx.scopeStack.size > savedScopeDepth) {
                 ctx.popScope()
+            }
+            while (ctx.frameDepth > savedFrameDepth) {
+                ctx.popLightweightFrame()
             }
             ctx.currentFile = prevFile
             ctx.currentDir = prevDir
@@ -120,7 +127,10 @@ class PhpCompilationResult(
         } catch (de: DynamoException) {
             val payload = de.payload
             when {
-                payload is PhpExitSignal -> payload.status
+                payload is PhpExitSignal -> {
+                    ctx.recordExit(payload)
+                    payload.status
+                }
                 payload is PhpThrowable -> throw payload
                 payload is PhpValue.PhpObject -> {
                     val msgProp = ctx.getProperty(payload, "message").toPhpString(ctx)
@@ -141,6 +151,7 @@ class PhpCompilationResult(
     override fun close() {
         val closeable = compiledModule as? AutoCloseable
         closeable?.close()
+        onClose?.invoke()
     }
 
     private fun applyExtensionIniDefaults(ctx: PhpContext) {
@@ -156,7 +167,11 @@ class PhpCompilationResult(
 
     private fun handleRuntimeException(ctx: PhpContext, de: DynamoException, isTopLevel: Boolean): PhpValue {
         val payload = de.payload
-        if (payload is PhpExitSignal) return payload.status
+        if (payload is PhpExitSignal) {
+            ctx.recordExit(payload)
+            if (!isTopLevel) throw payload
+            return payload.status
+        }
         if (payload is PhpThrowable) return handlePhpThrowable(ctx, payload, isTopLevel)
         if (payload is PhpValue.PhpObject) {
             if (isTopLevel && ctx.exceptionHandlerStack.isNotEmpty()) {
@@ -169,7 +184,11 @@ class PhpCompilationResult(
             throw PhpError(resolved, phpFile = ctx.currentFile, phpLine = ctx.currentLine)
         }
         val cause = de.cause
-        if (cause is PhpExitSignal) return cause.status
+        if (cause is PhpExitSignal) {
+            ctx.recordExit(cause)
+            if (!isTopLevel) throw cause
+            return cause.status
+        }
         if (cause is PhpThrowable) return handlePhpThrowable(ctx, cause, isTopLevel)
         throw PhpError(de.message ?: "Dynamo runtime failure", phpFile = ctx.currentFile, phpLine = ctx.currentLine)
     }

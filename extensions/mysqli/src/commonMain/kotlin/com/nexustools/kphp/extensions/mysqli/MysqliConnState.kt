@@ -1,6 +1,7 @@
 package com.nexustools.kphp.extensions.mysqli
 
 import com.nexustools.knode.mysql.MysqlConnection
+import com.nexustools.knode.mysql.MysqlResultSet
 import com.nexustools.knode.mysql.MysqlSecurityMode
 
 /**
@@ -24,4 +25,6 @@ class MysqliConnState {
     var charset: String = "utf8mb4"
     var reportMode: Int = 0
     var inTransaction: Boolean = false
+    val pendingMultiResults: ArrayDeque<MysqlResultSet> = ArrayDeque()
+    var currentMultiResult: MysqlResultSet? = null
 }

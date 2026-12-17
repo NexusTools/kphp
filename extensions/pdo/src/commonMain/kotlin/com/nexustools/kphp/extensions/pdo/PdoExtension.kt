@@ -1,5 +1,8 @@
 package com.nexustools.kphp.extensions.pdo
 
+import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.model.KNodeTlsConnectOptions
+import com.nexustools.knode.modules.fs.KNodeFs
 import com.nexustools.knode.mysql.MysqlConnectOptions
 import com.nexustools.knode.mysql.MysqlConnection
 import com.nexustools.knode.mysql.MysqlException
@@ -9,12 +12,14 @@ import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpConstantMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
 import com.nexustools.kphp.runtime.PhpException
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -23,6 +28,7 @@ import com.nexustools.kphp.runtime.PhpPropertyMeta
 import com.nexustools.kphp.runtime.PhpReference
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `pdo` extension implementing `PDO`, `PDOStatement`, `PDOException`, named `:param`
@@ -69,6 +75,13 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
         const val PARAM_STR = 2
         const val PARAM_LOB = 3
         const val PARAM_BOOL = 5
+
+        const val MYSQL_ATTR_SSL_KEY = 1007
+        const val MYSQL_ATTR_SSL_CERT = 1008
+        const val MYSQL_ATTR_SSL_CA = 1009
+        const val MYSQL_ATTR_SSL_CAPATH = 1010
+        const val MYSQL_ATTR_SSL_CIPHER = 1011
+        const val MYSQL_ATTR_SSL_VERIFY_SERVER_CERT = 1014
     }
 
     private lateinit var pdoMeta: PhpClassMeta
@@ -82,18 +95,43 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -105,13 +143,16 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -282,7 +323,13 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
             "PARAM_INT" to PhpConstantMeta("PARAM_INT", PhpValue.PhpInt(PARAM_INT.toLong())),
             "PARAM_STR" to PhpConstantMeta("PARAM_STR", PhpValue.PhpInt(PARAM_STR.toLong())),
             "PARAM_LOB" to PhpConstantMeta("PARAM_LOB", PhpValue.PhpInt(PARAM_LOB.toLong())),
-            "PARAM_BOOL" to PhpConstantMeta("PARAM_BOOL", PhpValue.PhpInt(PARAM_BOOL.toLong()))
+            "PARAM_BOOL" to PhpConstantMeta("PARAM_BOOL", PhpValue.PhpInt(PARAM_BOOL.toLong())),
+            "MYSQL_ATTR_SSL_KEY" to PhpConstantMeta("MYSQL_ATTR_SSL_KEY", PhpValue.PhpInt(MYSQL_ATTR_SSL_KEY.toLong())),
+            "MYSQL_ATTR_SSL_CERT" to PhpConstantMeta("MYSQL_ATTR_SSL_CERT", PhpValue.PhpInt(MYSQL_ATTR_SSL_CERT.toLong())),
+            "MYSQL_ATTR_SSL_CA" to PhpConstantMeta("MYSQL_ATTR_SSL_CA", PhpValue.PhpInt(MYSQL_ATTR_SSL_CA.toLong())),
+            "MYSQL_ATTR_SSL_CAPATH" to PhpConstantMeta("MYSQL_ATTR_SSL_CAPATH", PhpValue.PhpInt(MYSQL_ATTR_SSL_CAPATH.toLong())),
+            "MYSQL_ATTR_SSL_CIPHER" to PhpConstantMeta("MYSQL_ATTR_SSL_CIPHER", PhpValue.PhpInt(MYSQL_ATTR_SSL_CIPHER.toLong())),
+            "MYSQL_ATTR_SSL_VERIFY_SERVER_CERT" to PhpConstantMeta("MYSQL_ATTR_SSL_VERIFY_SERVER_CERT", PhpValue.PhpInt(MYSQL_ATTR_SSL_VERIFY_SERVER_CERT.toLong()))
         )
 
         pdoMeta = PhpClassMeta(
@@ -298,10 +345,17 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     val parsed = try {
                         PdoSqlRewriter.parseDsn(dsn)
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         throwPdoException(ctx, t.message ?: "Invalid DSN", "IM002", 0)
                     }
                     if (parsed.driver != "mysql") {
                         throwPdoException(ctx, "could not find driver '${parsed.driver}'", "IM002", 0)
+                    }
+                    val sslConfig = try {
+                        buildMysqlSslConfig(ctx, parsed.host, parsed.port, opts)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                        throwPdoException(ctx, t.message ?: "Invalid MySQL SSL configuration", "HY000", 2026)
                     }
                     val conn = MysqlConnection(
                         MysqlConnectOptions(
@@ -310,12 +364,14 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                             user = user,
                             password = pass,
                             database = parsed.database,
-                            security = MysqlSecurityMode.DISABLED
+                            security = sslConfig.first,
+                            tlsOptions = sslConfig.second
                         )
                     )
                     try {
-                        PdoSyncBridge.awaitPromise(conn.connect(), 10_000L)
+                        KphpAsyncBridge.awaitPromise(conn.connect(), 10_000L)
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         val code = (t as? MysqlException)?.errorCode ?: 2002
                         val sqlState = (t as? MysqlException)?.sqlState ?: "HY000"
                         throwPdoException(ctx, t.message ?: "SQLSTATE[$sqlState] [$code]", sqlState, code)
@@ -331,8 +387,15 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     self?.nativeData = st
                     ctx.registerCleanup {
                         try {
-                            PdoSyncBridge.awaitPromise(conn.end(), 2_000L)
-                        } catch (_: Throwable) {
+                            KphpAsyncBridge.awaitPromise(conn.end(), 2_000L)
+                        } catch (t: Throwable) {
+                            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                        } finally {
+                            try {
+                                KphpAsyncBridge.awaitPromise(conn.destroy(), 500L)
+                            } catch (t: Throwable) {
+                                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                            }
                         }
                     }
                     PhpValue.PhpNull
@@ -342,12 +405,13 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     val sql = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     val rewritten = PdoSqlRewriter.rewriteNamedParams(sql)
                     try {
-                        val prep = PdoSyncBridge.awaitPromise(st.connection.prepare(rewritten.sql), 30_000L)
+                        val prep = KphpAsyncBridge.awaitPromise(st.connection.prepare(rewritten.sql), 30_000L)
                         clearConnError(st)
                         val stmtObj = PhpValue.PhpObject(stmtMeta, ctx)
                         stmtObj.nativeData = PdoStatementState(st, sql, rewritten, prep)
                         stmtObj
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -357,7 +421,7 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     val sql = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     val fetchMode = args.getOrNull(1)?.get()?.takeIf { it !is PhpValue.PhpNull }?.toPhpInt()?.toInt() ?: st.defaultFetchMode
                     try {
-                        val rs = PdoSyncBridge.awaitPromise(st.connection.query(sql), 30_000L)
+                        val rs = KphpAsyncBridge.awaitPromise(st.connection.query(sql), 30_000L)
                         clearConnError(st)
                         if (rs.lastInsertId > 0L) st.lastInsertId = rs.lastInsertId
                         val stmtObj = PhpValue.PhpObject(stmtMeta, ctx)
@@ -366,6 +430,7 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                         stmtObj.nativeData = stmtState
                         stmtObj
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -374,11 +439,12 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                     val st = self?.nativeData as? PdoConnState ?: return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     val sql = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     try {
-                        val rs = PdoSyncBridge.awaitPromise(st.connection.query(sql), 30_000L)
+                        val rs = KphpAsyncBridge.awaitPromise(st.connection.query(sql), 30_000L)
                         clearConnError(st)
                         if (rs.lastInsertId > 0L) st.lastInsertId = rs.lastInsertId
                         PhpValue.PhpInt(rs.affectedRows)
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -386,7 +452,7 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                 "quote" to PhpMethodMeta("quote", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val st = self?.nativeData as? PdoConnState
                     val raw = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
-                    val quoted = st?.connection?.escape(raw) ?: ("'" + raw.replace("\\", "\\\\").replace("'", "\\'") + "'")
+                    val quoted = st?.connection?.escape(raw) ?: escapeSqlStringLiteral(raw)
                     PhpValue.PhpString.fromString(quoted)
                 },
                 "lastinsertid" to PhpMethodMeta("lastInsertId", PhpVisibility.PUBLIC) { _, self, _ ->
@@ -400,11 +466,12 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                         return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     }
                     try {
-                        PdoSyncBridge.awaitPromise(st.connection.query("START TRANSACTION"), 10_000L)
+                        KphpAsyncBridge.awaitPromise(st.connection.query("START TRANSACTION"), 10_000L)
                         st.inTransaction = true
                         clearConnError(st)
                         PhpValue.PhpBool.TRUE
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -416,11 +483,12 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                         return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     }
                     try {
-                        PdoSyncBridge.awaitPromise(st.connection.query("COMMIT"), 10_000L)
+                        KphpAsyncBridge.awaitPromise(st.connection.query("COMMIT"), 10_000L)
                         st.inTransaction = false
                         clearConnError(st)
                         PhpValue.PhpBool.TRUE
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -432,11 +500,12 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
                         return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     }
                     try {
-                        PdoSyncBridge.awaitPromise(st.connection.query("ROLLBACK"), 10_000L)
+                        KphpAsyncBridge.awaitPromise(st.connection.query("ROLLBACK"), 10_000L)
                         st.inTransaction = false
                         clearConnError(st)
                         PhpValue.PhpBool.TRUE
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         handleConnError(ctx, st, t)
                         PhpValue.PhpBool.FALSE
                     }
@@ -537,7 +606,7 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
         }
 
         return try {
-            val rs = PdoSyncBridge.awaitPromise(prep.execute(paramValues), 30_000L)
+            val rs = KphpAsyncBridge.awaitPromise(prep.execute(paramValues), 30_000L)
             st.resultSet = rs
             st.cursor = 0
             st.rowCount = if (rs.columns.isNotEmpty()) rs.rows.size.toLong() else rs.affectedRows
@@ -548,6 +617,7 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
             clearConnError(st.connState)
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             val code = (t as? MysqlException)?.errorCode ?: 1064
             val sqlSt = (t as? MysqlException)?.sqlState ?: "HY000"
             st.errorCode = sqlSt
@@ -695,6 +765,68 @@ class PdoExtension : PhpExtension(), KphpExtensionProvider {
             ERRMODE_WARNING -> ctx.triggerError("PDO: SQLSTATE[$sqlSt]: $msg", PhpError.E_WARNING)
             ERRMODE_EXCEPTION -> throwPdoException(ctx, msg, sqlSt, code)
         }
+    }
+
+    private fun buildMysqlSslConfig(
+        ctx: PhpContext,
+        host: String,
+        port: Int,
+        opts: PhpValue.PhpArray?
+    ): Pair<MysqlSecurityMode, KNodeTlsConnectOptions> {
+        if (opts == null) {
+            return MysqlSecurityMode.DISABLED to KNodeTlsConnectOptions(host = host, port = port)
+        }
+        val caPath = opts[MYSQL_ATTR_SSL_CA.toLong()]?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)?.ifBlank { null }
+        val certPath = opts[MYSQL_ATTR_SSL_CERT.toLong()]?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)?.ifBlank { null }
+        val keyPath = opts[MYSQL_ATTR_SSL_KEY.toLong()]?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)?.ifBlank { null }
+        val capathVal = opts[MYSQL_ATTR_SSL_CAPATH.toLong()]?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)?.ifBlank { null }
+        val cipherVal = opts[MYSQL_ATTR_SSL_CIPHER.toLong()]?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)?.ifBlank { null }
+        val verifyVal = opts[MYSQL_ATTR_SSL_VERIFY_SERVER_CERT.toLong()]?.takeIf { it !is PhpValue.PhpNull }
+        val hasSslAttr = caPath != null || certPath != null || keyPath != null ||
+            capathVal != null || cipherVal != null || verifyVal != null
+        if (!hasSslAttr) {
+            return MysqlSecurityMode.DISABLED to KNodeTlsConnectOptions(host = host, port = port)
+        }
+        val caList = if (caPath != null) {
+            listOf(KNodeFs.readFileSync(ctx.resolveFilePath(caPath)))
+        } else {
+            emptyList()
+        }
+        val certBuf: KNodeBuffer? = certPath?.let { KNodeFs.readFileSync(ctx.resolveFilePath(it)) }
+        val keyBuf: KNodeBuffer? = keyPath?.let { KNodeFs.readFileSync(ctx.resolveFilePath(it)) }
+        val verifyServerCert = verifyVal?.isTruthy() ?: true
+        val tlsOptions = KNodeTlsConnectOptions(
+            port = port,
+            host = host,
+            servername = if (verifyServerCert) host else "",
+            key = keyBuf,
+            cert = certBuf,
+            ca = caList,
+            rejectUnauthorized = verifyServerCert
+        )
+        val securityMode = when {
+            !verifyServerCert -> MysqlSecurityMode.REQUIRED
+            caList.isNotEmpty() -> MysqlSecurityMode.VERIFY_IDENTITY
+            else -> MysqlSecurityMode.REQUIRED
+        }
+        return securityMode to tlsOptions
+    }
+
+    private fun escapeSqlStringLiteral(raw: String): String = buildString(raw.length + 2) {
+        append('\'')
+        for (ch in raw) {
+            when (ch) {
+                '\u0000' -> append("\\0")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\\' -> append("\\\\")
+                '\'' -> append("\\'")
+                '"' -> append("\\\"")
+                '\u001A' -> append("\\Z")
+                else -> append(ch)
+            }
+        }
+        append('\'')
     }
 
     private fun throwPdoException(ctx: PhpContext, msg: String, sqlState: String, code: Int): Nothing {

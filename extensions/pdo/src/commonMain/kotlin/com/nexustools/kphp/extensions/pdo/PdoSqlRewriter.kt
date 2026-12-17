@@ -71,7 +71,14 @@ object PdoSqlRewriter {
                     out.append(ch)
                     i++
                 }
-                ch == '-' && i + 1 < sql.length && sql[i + 1] == '-' -> {
+                ch == '#' -> {
+                    val nl = sql.indexOf('\n', i + 1)
+                    val end = if (nl < 0) sql.length else nl + 1
+                    out.append(sql, i, end)
+                    i = end
+                }
+                ch == '-' && i + 1 < sql.length && sql[i + 1] == '-' &&
+                    (i + 2 == sql.length || sql[i + 2] == ' ' || sql[i + 2] == '\t' || sql[i + 2] == '\n' || sql[i + 2] == '\r') -> {
                     val nl = sql.indexOf('\n', i + 2)
                     val end = if (nl < 0) sql.length else nl + 1
                     out.append(sql, i, end)

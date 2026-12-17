@@ -4,7 +4,10 @@ import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.modules.crypto.KNodeCrypto
 import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.modules.path.KNodePath
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
+import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
 import com.nexustools.kphp.optimizer.PhpAstOptFun
 import com.nexustools.kphp.optimizer.PhpBuiltinOptFuns
 import com.nexustools.kphp.optimizer.PhpCompileTimeValue
@@ -49,10 +52,23 @@ class PhpEngine(
     val internalVars: LinkedHashMap<String, Any?> = LinkedHashMap()
     val contexts: LinkedHashSet<PhpContext> = LinkedHashSet()
 
+    private val engineLock = KNodePlatformLock()
+
+    @Volatile
+    private var _configVersion: Long = 1L
+
+    /**
+     * Monotonically incremented whenever constants, functions, classes, interfaces, traits,
+     * enums, INI defaults, or extensions are registered, enabling downstream bundle caching.
+     */
+    val configVersion: Long
+        get() = _configVersion
+
     private val classResolvers: MutableList<(PhpContext, String) -> Unit> = mutableListOf()
     private val resolvingByContext: MutableMap<PhpContext, MutableSet<String>> = LinkedHashMap()
     private val engineScopes: LinkedHashMap<String, AutoCloseable> = LinkedHashMap()
     private val fileInvalidationListeners: MutableList<(Collection<String>) -> Unit> = mutableListOf()
+    private val shutdownHooks: MutableList<() -> Unit> = mutableListOf()
 
     init {
         registerCoreConstants()
@@ -138,6 +154,7 @@ class PhpEngine(
 
     private fun registerCoreClasses() {
         registerClass(PhpClassMeta("stdClass"))
+        registerClass(PhpClassMeta("__PHP_Incomplete_Class"))
     }
 
     private fun registerStdlibModules() {
@@ -163,12 +180,17 @@ class PhpEngine(
         require(canonical.isNotEmpty() && PhpIdentifiers.isCanonicalConstantKey(canonical)) {
             "Invalid PHP constant key '$name' -> '$canonical'"
         }
-        constants[canonical] = value
-        defines[canonical] = true
-        constantOriginalNames[canonical] = PhpIdentifiers.normalizeQualifiedName(name)
+        val origName = PhpIdentifiers.normalizeQualifiedName(name)
+        engineLock.withLock {
+            constants[canonical] = value
+            defines[canonical] = true
+            constantOriginalNames[canonical] = origName
+            _configVersion++
+        }
     }
 
     fun registerConstants(map: Map<String, PhpValue>) {
+        if (map.isEmpty()) return
         for ((k, v) in map) registerConstant(k, v)
     }
 
@@ -176,7 +198,10 @@ class PhpEngine(
         require(PhpIdentifiers.isCanonicalLowercaseKey(fn.registryName)) {
             "PhpFunction registryName '${fn.registryName}' must be canonical lowercase"
         }
-        functions[fn.registryName] = fn
+        engineLock.withLock {
+            functions[fn.registryName] = fn
+            _configVersion++
+        }
     }
 
     fun registerFunction(
@@ -196,11 +221,14 @@ class PhpEngine(
 
     fun withAstOptimizer(functionName: String, optFun: PhpAstOptFun): PhpEngine {
         val norm = PhpIdentifiers.normalizeRegistryName(functionName)
-        val existing = functions[norm]
-        if (existing != null) {
-            functions[norm] = existing.withAstOptimizer(optFun)
-        } else {
-            functions[norm] = PhpFunction(name = functionName, astOptimizer = optFun) { _, _ -> PhpValue.PhpNull }
+        engineLock.withLock {
+            val existing = functions[norm]
+            if (existing != null) {
+                functions[norm] = existing.withAstOptimizer(optFun)
+            } else {
+                functions[norm] = PhpFunction(name = functionName, astOptimizer = optFun) { _, _ -> PhpValue.PhpNull }
+            }
+            _configVersion++
         }
         return this
     }
@@ -209,7 +237,10 @@ class PhpEngine(
         require(PhpIdentifiers.isCanonicalLowercaseKey(meta.registryName)) {
             "PhpClassMeta registryName '${meta.registryName}' must be canonical lowercase"
         }
-        classes[meta.registryName] = meta
+        engineLock.withLock {
+            classes[meta.registryName] = meta
+            _configVersion++
+        }
     }
 
     fun registerClasses(list: Iterable<PhpClassMeta>) {
@@ -220,21 +251,30 @@ class PhpEngine(
         require(PhpIdentifiers.isCanonicalLowercaseKey(meta.registryName)) {
             "PhpInterfaceMeta registryName '${meta.registryName}' must be canonical lowercase"
         }
-        interfaces[meta.registryName] = meta
+        engineLock.withLock {
+            interfaces[meta.registryName] = meta
+            _configVersion++
+        }
     }
 
     fun registerTrait(meta: PhpTraitMeta) {
         require(PhpIdentifiers.isCanonicalLowercaseKey(meta.registryName)) {
             "PhpTraitMeta registryName '${meta.registryName}' must be canonical lowercase"
         }
-        traits[meta.registryName] = meta
+        engineLock.withLock {
+            traits[meta.registryName] = meta
+            _configVersion++
+        }
     }
 
     fun registerEnum(meta: PhpEnumMeta) {
         require(PhpIdentifiers.isCanonicalLowercaseKey(meta.registryName)) {
             "PhpEnumMeta registryName '${meta.registryName}' must be canonical lowercase"
         }
-        enums[meta.registryName] = meta
+        engineLock.withLock {
+            enums[meta.registryName] = meta
+            _configVersion++
+        }
     }
 
     fun registerIniDefault(key: String, value: String) {
@@ -242,7 +282,10 @@ class PhpEngine(
         require(PhpIdentifiers.isCanonicalLowercaseKey(canonical)) {
             "INI setting key '$key' must be canonical lowercase"
         }
-        iniDefaults[canonical] = value
+        engineLock.withLock {
+            iniDefaults[canonical] = value
+            _configVersion++
+        }
     }
 
     fun registerExtension(extension: PhpExtension) {
@@ -250,7 +293,10 @@ class PhpEngine(
         require(PhpIdentifiers.isCanonicalLowercaseKey(extKey)) {
             "Extension name '${extension.name}' must produce a canonical lowercase key"
         }
-        extensions[extKey] = extension
+        engineLock.withLock {
+            extensions[extKey] = extension
+            _configVersion++
+        }
         extension.onInit(this)
         registerConstants(extension.constants)
         for ((fnKey, fn) in extension.functions) {
@@ -273,8 +319,24 @@ class PhpEngine(
         }
     }
 
+    /**
+     * Registers a deterministic shutdown callback invoked in LIFO order when [close] runs.
+     */
+    fun registerShutdownHook(hook: () -> Unit): AutoCloseable {
+        engineLock.withLock {
+            shutdownHooks.add(hook)
+        }
+        return AutoCloseable {
+            engineLock.withLock {
+                shutdownHooks.remove(hook)
+            }
+        }
+    }
+
     fun registerClassResolver(resolver: (PhpContext, String) -> Unit) {
-        classResolvers.add(resolver)
+        engineLock.withLock {
+            classResolvers.add(resolver)
+        }
     }
 
     /**
@@ -293,16 +355,24 @@ class PhpEngine(
             }
         }
 
-        val active = resolvingByContext.getOrPut(ctx) { LinkedHashSet() }
-        if (!active.add(canonicalName)) return null
+        val resolversSnapshot = engineLock.withLock {
+            val active = resolvingByContext.getOrPut(ctx) { LinkedHashSet() }
+            if (!active.add(canonicalName)) return null
+            classResolvers.toList()
+        }
         try {
-            for (resolver in classResolvers) {
+            for (resolver in resolversSnapshot) {
                 resolver(ctx, originalName)
                 ctx.classes[canonicalName]?.let { return it }
             }
         } finally {
-            active.remove(canonicalName)
-            if (active.isEmpty()) resolvingByContext.remove(ctx)
+            engineLock.withLock {
+                val active = resolvingByContext[ctx]
+                if (active != null) {
+                    active.remove(canonicalName)
+                    if (active.isEmpty()) resolvingByContext.remove(ctx)
+                }
+            }
         }
         return null
     }
@@ -335,53 +405,72 @@ class PhpEngine(
             stdoutSink = stdoutSink,
             stderrSink = stderrSink
         )
-        contexts.add(ctx)
+        engineLock.withLock {
+            contexts.add(ctx)
+        }
         return ctx
     }
 
+    internal fun removeContext(ctx: PhpContext) {
+        engineLock.withLock {
+            contexts.remove(ctx)
+            resolvingByContext.remove(ctx)
+        }
+    }
+
     fun registerEngineScope(key: String, scope: AutoCloseable) {
-        val existing = engineScopes.put(key, scope)
+        val existing = engineLock.withLock {
+            engineScopes.put(key, scope)
+        }
         if (existing != null && existing !== scope) {
             existing.close()
         }
     }
 
-    fun getEngineScope(key: String): AutoCloseable? = engineScopes[key]
+    fun getEngineScope(key: String): AutoCloseable? = engineLock.withLock { engineScopes[key] }
 
     fun evictEngineScope(key: String): Boolean {
-        val removed = engineScopes.remove(key) ?: return false
+        val removed = engineLock.withLock {
+            engineScopes.remove(key)
+        } ?: return false
         removed.close()
         return true
     }
 
     fun addFileInvalidationListener(listener: (Collection<String>) -> Unit) {
-        if (listener !in fileInvalidationListeners) {
-            fileInvalidationListeners.add(listener)
+        engineLock.withLock {
+            if (listener !in fileInvalidationListeners) {
+                fileInvalidationListeners.add(listener)
+            }
         }
     }
 
     fun removeFileInvalidationListener(listener: (Collection<String>) -> Unit) {
-        fileInvalidationListeners.remove(listener)
+        engineLock.withLock {
+            fileInvalidationListeners.remove(listener)
+        }
     }
 
     fun invalidateFiles(changedPaths: Collection<String>) {
         if (changedPaths.isEmpty()) return
-        val snapshot = fileInvalidationListeners.toList()
+        val snapshot = engineLock.withLock { fileInvalidationListeners.toList() }
         for (listener in snapshot) {
             listener(changedPaths)
         }
     }
 
     fun getConfigurationSha1(): String {
-        val sortedExts = extensions.keys.sorted().joinToString(",") { key ->
-            "$key@${extensions[key]?.version ?: VERSION}"
+        val sortedExts = engineLock.withLock {
+            extensions.keys.sorted().joinToString(",") { key ->
+                "$key@${extensions[key]?.version ?: VERSION}"
+            }
         }
         val hash = KNodeCrypto.createHash("sha1")
         hash.update("v$REVISION|$sortedExts")
         return hash.digest(KNodeBufferEncoding.HEX)
     }
 
-    fun toCompileConfig(): PhpEngineCompileConfig {
+    fun toCompileConfig(): PhpEngineCompileConfig = engineLock.withLock {
         val compileConstants = LinkedHashMap<String, PhpCompileTimeValue>(constants.size)
         for ((k, v) in constants) {
             toCompileTimeValue(v)?.let { compileConstants[k] = it }
@@ -390,7 +479,7 @@ class PhpEngine(
         for ((k, fn) in functions) {
             fn.astOptimizer?.let { optFuns[k] = it }
         }
-        return PhpEngineCompileConfig(
+        PhpEngineCompileConfig(
             phpVersion = VERSION,
             constants = compileConstants,
             defines = defines.toMap(),
@@ -406,30 +495,54 @@ class PhpEngine(
 
     override fun close() {
         var firstError: Throwable? = null
-        for (ctx in contexts.toList()) {
+        val contextsSnapshot: List<PhpContext>
+        val scopesSnapshot: List<AutoCloseable>
+        val extensionsSnapshot: List<PhpExtension>
+        val hooksSnapshot: List<() -> Unit>
+        engineLock.withLock {
+            contextsSnapshot = contexts.toList()
+            contexts.clear()
+            resolvingByContext.clear()
+            scopesSnapshot = engineScopes.values.toList()
+            engineScopes.clear()
+            fileInvalidationListeners.clear()
+            extensionsSnapshot = extensions.values.toList()
+            hooksSnapshot = shutdownHooks.toList()
+            shutdownHooks.clear()
+        }
+
+        for (ctx in contextsSnapshot) {
             try {
                 ctx.close()
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 if (firstError == null) firstError = t else firstError.addSuppressed(t)
             }
         }
-        contexts.clear()
 
-        val scopes = engineScopes.values.toList()
-        engineScopes.clear()
-        for (i in scopes.indices.reversed()) {
+        for (i in scopesSnapshot.indices.reversed()) {
             try {
-                scopes[i].close()
+                scopesSnapshot[i].close()
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 if (firstError == null) firstError = t else firstError.addSuppressed(t)
             }
         }
-        fileInvalidationListeners.clear()
 
-        for (ext in extensions.values) {
+        for (i in extensionsSnapshot.indices.reversed()) {
             try {
-                ext.onClose(this)
+                extensionsSnapshot[i].onClose(this)
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+            }
+        }
+
+        for (i in hooksSnapshot.indices.reversed()) {
+            try {
+                hooksSnapshot[i].invoke()
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 if (firstError == null) firstError = t else firstError.addSuppressed(t)
             }
         }

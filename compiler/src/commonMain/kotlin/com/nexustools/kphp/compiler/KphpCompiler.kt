@@ -9,9 +9,12 @@ import com.nexustools.jitdynamo.wrapper.JavaClassWrapperGenerator
 import com.nexustools.jitdynamo.wrapper.KotlinClassWrapperGenerator
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.modules.fs.KNodeFs
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpLoadedExtension
+import com.nexustools.kphp.abi.KphpOptimizationRegistrar
 import com.nexustools.kphp.optimizer.PhpDeclaredSymbolCollector
+import com.nexustools.kphp.optimizer.PhpEngineCompileConfig
 import com.nexustools.kphp.optimizer.PhpFileLoader
 import com.nexustools.kphp.optimizer.PhpIntraFileOptimizer
 import com.nexustools.kphp.optimizer.PhpLinkedProgram
@@ -42,7 +45,21 @@ class KphpCompiler(
     val perFileCache: PhpPerFileIrCache = options.perFileCache ?: PhpPerFileIrCache(),
     val wholeProgramCache: PhpWholeProgramCache = options.wholeProgramCache ?: PhpWholeProgramCache(perFileCache)
 ) {
+    private data class BundleCacheKey(
+        val engineConfigVersion: Long,
+        val registrarConfigVersion: Long,
+        val optimizationLevelName: String,
+        val tierName: String?,
+        val optimizeStage1: Boolean,
+        val optimizeStage2: Boolean,
+        val strictTypesDefault: Boolean,
+        val optionsRegistrar: KphpOptimizationRegistrar?,
+        val regCounts: Long
+    )
+
+    private val lock = KNodePlatformLock()
     private val engineBackendHandles = LinkedHashMap<String, KphpClassLoaderHandle>()
+    private val optBundleCache = LinkedHashMap<BundleCacheKey, Pair<KphpOptimizationBundle, PhpEngineCompileConfig>>()
     private val dynamicUnitCache: PhpDynamicUnitCache = resolveOrCreateDynamicUnitCache()
     private var ephemeralModuleSeq: Long = 0L
 
@@ -53,7 +70,8 @@ class KphpCompiler(
         engine.addFileInvalidationListener { changedPaths ->
             wholeProgramCache.invalidateFiles(changedPaths)
             dynamicUnitCache.invalidateFiles(changedPaths)
-            for (handle in engineBackendHandles.values) {
+            val handles = lock.withLock { engineBackendHandles.values.toList() }
+            for (handle in handles) {
                 for (path in changedPaths) {
                     handle.invalidateFile(path)
                 }
@@ -69,10 +87,47 @@ class KphpCompiler(
         return created
     }
 
+    private fun registrarEntryChecksum(reg: KphpOptimizationRegistrar?): Long {
+        if (reg == null) return 0L
+        var h = reg.irPasses.size.toLong()
+        h = h * 31L + reg.pureIntrinsicEvaluators.size
+        h = h * 31L + reg.namedPureIntrinsicEvaluators.size
+        h = h * 31L + reg.astOptFuns.size
+        h = h * 31L + reg.astPasses.size
+        h = h * 31L + reg.functionEffects.size
+        h = h * 31L + reg.artifactMaterializers.size
+        return h
+    }
+
+    private fun getOrCollectOptimizationBundle(opts: KphpCompilerOptions): Pair<KphpOptimizationBundle, PhpEngineCompileConfig> {
+        val regCounts = registrarEntryChecksum(registrar.optimizationRegistrar) * 31L +
+            registrarEntryChecksum(opts.optimizationRegistrar)
+        val key = BundleCacheKey(
+            engineConfigVersion = engine.configVersion,
+            registrarConfigVersion = registrar.configVersion,
+            optimizationLevelName = opts.optimizationLevel.name,
+            tierName = opts.tier?.name,
+            optimizeStage1 = opts.optimizeStage1,
+            optimizeStage2 = opts.optimizeStage2,
+            strictTypesDefault = opts.strictTypesDefault,
+            optionsRegistrar = opts.optimizationRegistrar,
+            regCounts = regCounts
+        )
+        lock.withLock {
+            optBundleCache[key]?.let { return it }
+        }
+        val bundle = KphpOptimizationBundle.collect(engine, opts, registrar)
+        val compileConfig = bundle.buildCompileConfig(engine)
+        val entry = bundle to compileConfig
+        return lock.withLock {
+            optBundleCache.getOrPut(key) { entry }
+        }
+    }
+
     private fun getOrCreateEngineHandle(
         opts: KphpCompilerOptions,
         bundle: KphpOptimizationBundle
-    ): KphpClassLoaderHandle {
+    ): KphpClassLoaderHandle = lock.withLock {
         val scopeKey = "kphp_backend:${bundle.signature}"
         val existing = engine.getEngineScope(scopeKey) as? KphpClassLoaderHandle
         if (existing != null) {
@@ -82,7 +137,7 @@ class KphpCompiler(
         val created = KphpClassLoaderHandle(engine, opts, bundle)
         engine.registerEngineScope(scopeKey, created)
         engineBackendHandles[scopeKey] = created
-        return created
+        created
     }
 
     companion object {
@@ -122,8 +177,7 @@ class KphpCompiler(
         overrideOptions: KphpCompilerOptions? = null
     ): PhpCompilationResult {
         val opts = overrideOptions ?: options
-        val optBundle = KphpOptimizationBundle.collect(engine, opts, registrar)
-        val compileConfig = optBundle.buildCompileConfig(engine)
+        val (optBundle, compileConfig) = getOrCollectOptimizationBundle(opts)
         val canonicalEntry = if (filePath.startsWith("<")) filePath else PhpFileLoader.canonicalizePath(filePath)
 
         if (opts.optimizeStage2 && opts.fileLoader != null) {
@@ -196,8 +250,7 @@ class KphpCompiler(
         overrideOptions: KphpCompilerOptions? = null
     ): PhpCompilationResult {
         val opts = overrideOptions ?: options
-        val optBundle = KphpOptimizationBundle.collect(engine, opts, registrar)
-        val compileConfig = optBundle.buildCompileConfig(engine)
+        val (optBundle, compileConfig) = getOrCollectOptimizationBundle(opts)
         val customLoader = fileLoader ?: opts.fileLoader
         val effectiveLoader = customLoader ?: createDefaultFileLoader()
         val canonicalEntry = PhpFileLoader.canonicalizePath(entryFilePath)
@@ -515,7 +568,8 @@ class KphpCompiler(
         val moduleKey = if (isEngineCached && normalizedEntry != null) {
             "${module.packageName}.${module.name}@$normalizedEntry"
         } else {
-            "${module.packageName}.${module.name}@ephemeral#${++ephemeralModuleSeq}"
+            val seq = lock.withLock { ++ephemeralModuleSeq }
+            "${module.packageName}.${module.name}@ephemeral#$seq"
         }
         val compiledModule = KphpCompilerBackend.compileModule(
             module = module,
@@ -526,8 +580,26 @@ class KphpCompiler(
             moduleKey = moduleKey
         )
         hooks.compiledModule = compiledModule
-        if (!isEngineCached && compiledModule is AutoCloseable && contextTemplate != null) {
-            contextTemplate.registerRequestScope(compiledModule)
+        val ephemeralEvict: (() -> Unit)? = if (!isEngineCached) {
+            var evicted = false
+            {
+                lock.withLock {
+                    if (!evicted) {
+                        evicted = true
+                        handle.evictModule(moduleKey)
+                    }
+                }
+            }
+        } else {
+            null
+        }
+        if (!isEngineCached && contextTemplate != null) {
+            contextTemplate.registerRequestScope(
+                AutoCloseable {
+                    (compiledModule as? AutoCloseable)?.close()
+                    ephemeralEvict?.invoke()
+                }
+            )
         }
 
         val dynamicOpts = opts.copy(
@@ -579,7 +651,8 @@ class KphpCompiler(
             entryFilePath = entryFilePath,
             options = opts,
             dynamicFileExecutor = dynamicFileExecutor,
-            dynamicCodeExecutor = dynamicCodeExecutor
+            dynamicCodeExecutor = dynamicCodeExecutor,
+            onClose = ephemeralEvict
         )
     }
 }

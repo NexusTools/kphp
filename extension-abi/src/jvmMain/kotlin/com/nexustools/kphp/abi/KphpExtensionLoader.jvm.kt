@@ -3,22 +3,9 @@ package com.nexustools.kphp.abi
 import java.io.File
 import java.net.URLClassLoader
 import java.util.ServiceLoader
+import kotlin.coroutines.cancellation.CancellationException
 
-actual object KphpExtensionLoader {
-    actual fun registerBundledProvider(provider: KphpExtensionProvider) {
-        KphpBundledProviderRegistry.register(provider)
-    }
-
-    actual fun unregisterBundledProvider(name: String): Boolean =
-        KphpBundledProviderRegistry.unregister(name)
-
-    actual fun getBundledProviders(): List<KphpExtensionProvider> =
-        KphpBundledProviderRegistry.all()
-
-    actual fun clearBundledProviders() {
-        KphpBundledProviderRegistry.clear()
-    }
-
+internal actual object KphpPlatformExtensionLoader {
     actual fun discoverProviders(): List<KphpExtensionProvider> {
         val discovered = LinkedHashMap<String, KphpExtensionProvider>()
         for (p in KphpBundledProviderRegistry.all()) {
@@ -32,12 +19,6 @@ actual object KphpExtensionLoader {
         }
         return discovered.values.toList()
     }
-
-    actual fun loadBundled(name: String, registrar: KphpExtensionRegistrar): KphpLoadedExtension =
-        KphpBundledProviderRegistry.loadSingle(name, registrar)
-
-    actual fun loadAllBundled(registrar: KphpExtensionRegistrar): List<KphpLoadedExtension> =
-        KphpBundledProviderRegistry.loadAll(registrar)
 
     actual fun loadDynamicLibrary(
         path: String,
@@ -92,9 +73,11 @@ actual object KphpExtensionLoader {
         } catch (t: Throwable) {
             try {
                 urlLoader.close()
-            } catch (_: Throwable) {
+            } catch (closeErr: Throwable) {
+                if (closeErr is CancellationException || closeErr is Error) throw closeErr
+                t.addSuppressed(closeErr)
             }
-            if (t is KphpExtensionLoadException) throw t
+            if (t is CancellationException || t is Error || t is KphpExtensionLoadException) throw t
             throw KphpExtensionLoadException("Failed to load JVM extension '$extensionName' from '$path': ${t.message}", t)
         }
     }

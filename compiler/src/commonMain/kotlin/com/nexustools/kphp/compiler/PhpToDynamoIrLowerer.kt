@@ -240,11 +240,16 @@ class PhpToDynamoIrLowerer(
             return if (namespace.isEmpty()) clean else "$namespace\\$clean"
         }
 
-        fun resolveClassName(raw: String): String {
+        fun resolveClassName(
+            raw: String,
+            isFullyQualified: Boolean = false,
+            isRelativeNamespace: Boolean = false
+        ): String {
             val clean = raw.removePrefix("\\")
             val lower = clean.lowercase()
             if (lower == "self" || lower == "static" || lower == "parent") return clean
-            if (raw.startsWith("\\")) return clean
+            if (isFullyQualified || raw.startsWith("\\")) return clean
+            if (isRelativeNamespace) return qualify(clean)
             val head = clean.substringBefore('\\').lowercase()
             val alias = useClassAliases[head]
             if (alias != null) {
@@ -252,6 +257,12 @@ class PhpToDynamoIrLowerer(
             }
             return qualify(clean)
         }
+
+        fun resolveClassName(expr: PhpNameExpr): String =
+            resolveClassName(expr.name, expr.isFullyQualified, expr.isRelativeNamespace)
+
+        fun resolveClassName(node: PhpNamedTypeNode): String =
+            resolveClassName(node.name, node.isFullyQualified, node.isRelativeNamespace)
 
         fun resolveFunctionName(expr: PhpNameExpr): String {
             val clean = expr.name.removePrefix("\\")
@@ -1261,7 +1272,7 @@ class PhpToDynamoIrLowerer(
                 val lhsReg = lowerExpr(expr.left, ctx)
                 val dst = b.allocReg(DynamoType.Bool)
                 if (expr.classRef is PhpNameExpr) {
-                    val resolved = ctx.resolveClassName((expr.classRef as PhpNameExpr).name)
+                    val resolved = ctx.resolveClassName(expr.classRef as PhpNameExpr)
                     val nativeFqn = resolveNativeJvmTypeName(resolved, ctx)
                     val lhsRefType = ctx.regScalarTypes[lhsReg] as? DynamoType.Ref
                         ?: (expr.left as? PhpVariableExpr)?.let { v ->
@@ -1296,6 +1307,8 @@ class PhpToDynamoIrLowerer(
             is PhpThrowExpr -> {
                 val exReg = lowerExpr(expr.expression, ctx)
                 b.throwEx(exReg, line)
+                val deadBlock = b.createBlock("throw_expr_dead")
+                b.switchToBlock(deadBlock)
                 emitConstNull(ctx, line)
             }
         }
@@ -1959,7 +1972,10 @@ class PhpToDynamoIrLowerer(
                         }
                     }
                     val skipFrame = targetReport.isLeaf && targetReport.isNoThrow
-                    if (!skipFrame) {
+                    val dst = b.allocReg(DynamoType.Dynamic)
+                    if (skipFrame) {
+                        b.callDirect(dst, fnId, argRegs.toIntArray(), line)
+                    } else {
                         val op = if (targetReport.deoptRequired) KphpIntrinsicOp.ENTER_FRAME else KphpIntrinsicOp.ENTER_LIGHTWEIGHT_FRAME
                         val frameArgs = if (targetReport.deoptRequired) {
                             listOf(emitConstStr(ctx, canonicalCallTarget, line)) + passedArgRegs
@@ -1967,11 +1983,27 @@ class PhpToDynamoIrLowerer(
                             listOf(emitConstStr(ctx, canonicalCallTarget, line), emitConstI64(ctx, line.toLong(), line)) + passedArgRegs
                         }
                         emitIntrinsicOp(ctx, op, frameArgs, line)
-                    }
-                    val dst = b.allocReg(DynamoType.Dynamic)
-                    b.callDirect(dst, fnId, argRegs.toIntArray(), line)
-                    if (!skipFrame) {
                         val exitOp = if (targetReport.deoptRequired) KphpIntrinsicOp.EXIT_FRAME else KphpIntrinsicOp.EXIT_LIGHTWEIGHT_FRAME
+                        val callTryBlock = b.createBlock("call_frame_try")
+                        val callAfterBlock = b.createBlock("call_frame_after")
+                        val callCatchBlock = b.createBlock("call_frame_unwind")
+                        b.jump(callTryBlock, line)
+                        b.switchToBlock(callTryBlock)
+                        b.callDirect(dst, fnId, argRegs.toIntArray(), line)
+                        b.jump(callAfterBlock, line)
+                        val excReg = b.allocReg(DynamoType.Dynamic)
+                        b.addTryRegion(
+                            tryStartBlock = callTryBlock,
+                            tryEndBlock = callTryBlock,
+                            catchBlock = callCatchBlock,
+                            catchReg = excReg,
+                            catchTypeFqn = null
+                        )
+                        b.switchToBlock(callCatchBlock)
+                        b.catchException(excReg, line)
+                        emitIntrinsicOp(ctx, exitOp, emptyList(), line)
+                        b.throwEx(excReg, line)
+                        b.switchToBlock(callAfterBlock)
                         emitIntrinsicOp(ctx, exitOp, emptyList(), line)
                     }
                     return dst
@@ -2088,7 +2120,7 @@ class PhpToDynamoIrLowerer(
         }
         val argRegs = expr.arguments.map { if (it.byRef) lowerLvalueRef(it.value, ctx, line) else lowerExpr(it.value, ctx) }
         if (classRef is PhpNameExpr) {
-            val resolved = ctx.resolveClassName(classRef.name)
+            val resolved = ctx.resolveClassName(classRef)
             val canon = PhpIdentifiers.normalizeRegistryName(resolved)
             val declClass = ctx.moduleState.declaredClassesByCanonical[canon]
             if (declClass != null && !requiresPhpObjectRuntime(declClass)) {
@@ -2594,6 +2626,7 @@ class PhpToDynamoIrLowerer(
             fnCtx.thisReg = emitIntrinsic(fnCtx, "__kphp_current_this", emptyList(), span.startLine)
         }
 
+        var deoptTryStartBlock = -1
         if (report.deoptRequired) {
             parentCtx.moduleState.deoptFunctionIds.add(id)
             val loadedArgs = params.indices.map { idx ->
@@ -2602,6 +2635,9 @@ class PhpToDynamoIrLowerer(
                 r
             }
             emitIntrinsic(fnCtx, "__kphp_enter_frame", listOf(emitConstStr(fnCtx, name, span.startLine)) + loadedArgs, span.startLine)
+            deoptTryStartBlock = builder.createBlock("deopt_try_start")
+            builder.jump(deoptTryStartBlock, span.startLine)
+            builder.switchToBlock(deoptTryStartBlock)
             for ((idx, p) in params.withIndex()) {
                 val pReg = loadedArgs[idx]
                 val effective = applyDefaultAndTypeCheck(pReg, idx, p, fnCtx, span.startLine)
@@ -2667,6 +2703,22 @@ class PhpToDynamoIrLowerer(
         if (!builder.blockHasTerminator()) {
             val rNull = emitConstNull(fnCtx, span.startLine)
             emitReturnWithCleanup(fnCtx, rNull, span.startLine)
+        }
+        if (deoptTryStartBlock >= 0) {
+            val deoptTryEndBlock = builder.blockCount - 1
+            val unwindCatchBlock = builder.createBlock("deopt_unwind_catch")
+            val excReg = builder.allocReg(DynamoType.Dynamic)
+            builder.addTryRegion(
+                tryStartBlock = deoptTryStartBlock,
+                tryEndBlock = deoptTryEndBlock,
+                catchBlock = unwindCatchBlock,
+                catchReg = excReg,
+                catchTypeFqn = null
+            )
+            builder.switchToBlock(unwindCatchBlock)
+            builder.catchException(excReg, span.startLine)
+            emitIntrinsic(fnCtx, "__kphp_exit_frame", emptyList(), span.startLine)
+            builder.throwEx(excReg, span.startLine)
         }
         return builder.build()
     }
@@ -3392,7 +3444,9 @@ class PhpToDynamoIrLowerer(
             } else {
                 emptyList()
             }
-            val compiledFn = if (m.isAbstract || m.body == null) {
+            val isAbstractOrStub = m.isAbstract || m.body == null
+            val flattenDirect = traitName == null && (m.isStatic || isAbstractOrStub)
+            val methodTargetFn = if (isAbstractOrStub) {
                 lowerAbstractStubFunction(methodFnId, m.name, m.params, m.span)
             } else {
                 val report = scopeAnalyzer.analyzeStatements(bodyStmts)
@@ -3411,10 +3465,12 @@ class PhpToDynamoIrLowerer(
                     passThisAsParam0 = !m.isStatic
                 )
             }
-            ctx.moduleState.functions.add(compiledFn)
+            if (!flattenDirect) {
+                ctx.moduleState.functions.add(methodTargetFn)
+            }
 
-            val wrapperFn = if (m.isAbstract || m.body == null) {
-                lowerAbstractStubFunction("cls_$methodFnId", m.name, m.params, m.span)
+            val declMethodFn = if (flattenDirect) {
+                methodTargetFn
             } else {
                 buildMethodWrapperFunction(
                     wrapperId = "cls_$methodFnId",
@@ -3435,7 +3491,7 @@ class PhpToDynamoIrLowerer(
                     name = m.name,
                     visibility = mapDynamoVisibility(m.visibility),
                     modifiers = mods,
-                    function = wrapperFn
+                    function = declMethodFn
                 )
             )
             val paramDescs = m.params.mapIndexed { idx, p ->
@@ -3749,7 +3805,7 @@ class PhpToDynamoIrLowerer(
 
     private fun lowerClassRefAsString(classRef: PhpExpression, ctx: FnLoweringContext, line: Int): Int {
         return when (classRef) {
-            is PhpNameExpr -> emitConstStr(ctx, ctx.resolveClassName(classRef.name), line)
+            is PhpNameExpr -> emitConstStr(ctx, ctx.resolveClassName(classRef), line)
             else -> lowerExpr(classRef, ctx)
         }
     }
@@ -4158,7 +4214,7 @@ class PhpToDynamoIrLowerer(
     private fun formatTypeNodeName(node: PhpTypeNode, ctx: FnLoweringContext): String = when (node) {
         is PhpNamedTypeNode -> {
             val lower = node.name.lowercase()
-            if (lower in PRIMITIVE_PHP_TYPES) lower else ctx.resolveClassName(node.name)
+            if (lower in PRIMITIVE_PHP_TYPES) lower else ctx.resolveClassName(node)
         }
         is PhpNullableTypeNode -> "?${formatTypeNodeName(node.inner, ctx)}"
         is PhpUnionTypeNode -> node.types.joinToString("|") { formatTypeNodeName(it, ctx) }

@@ -34,22 +34,23 @@ class KphpGradlePlugin : Plugin<Project> {
             enableNoopBypass.set(project.provider { extension.enableNoopBypass })
             treeShakeDeadSymbols.set(project.provider { extension.treeShakeDeadSymbols })
             entrypointPath.set(project.provider { extension.entrypoint })
-            outputDirectory.set(project.layout.buildDirectory.dir(extension.outputDir.removePrefix("build/")))
-            val srcDir = File(project.projectDir, extension.sourceDir)
-            if (srcDir.isDirectory) {
-                sourceDirectory.set(srcDir)
-            }
+            outputDirectory.set(
+                project.layout.buildDirectory.dir(
+                    project.provider { extension.outputDir.removePrefix("build/") }
+                )
+            )
+            sourceDirectory.set(
+                project.layout.dir(
+                    project.provider {
+                        File(project.projectDir, extension.sourceDir).takeIf { it.isDirectory }
+                    }
+                )
+            )
         }
 
         project.afterEvaluate {
             if (extension.genericUiBridge || extension.multiFrontendActive || extension.composerLibraries.isNotEmpty()) {
                 extension.bundleJitDynamoIntoCore = false
-            }
-            val srcDir = File(project.projectDir, extension.sourceDir)
-            if (srcDir.isDirectory) {
-                transpileTask.configure {
-                    sourceDirectory.set(srcDir)
-                }
             }
             if (extension.composerLibraries.isNotEmpty()) {
                 val composerTask = project.tasks.register(TASK_TRANSPILE_COMPOSER) {

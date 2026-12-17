@@ -8,7 +8,7 @@ class KphpLoadedExtension(
     val descriptor: KphpExtensionDescriptor,
     val source: String,
     private val onUnload: () -> Unit = {}
-) {
+) : AutoCloseable {
     var isLoaded: Boolean = true
         private set
 
@@ -16,5 +16,9 @@ class KphpLoadedExtension(
         if (!isLoaded) return
         isLoaded = false
         onUnload()
+    }
+
+    override fun close() {
+        unload()
     }
 }

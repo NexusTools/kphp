@@ -6,12 +6,14 @@ import com.nexustools.kphp.runtime.PhpConstantMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpException
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpMethodMeta
 import com.nexustools.kphp.runtime.PhpPropertyMeta
 import com.nexustools.kphp.runtime.PhpProtocolNames
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 
 /**
@@ -272,7 +274,8 @@ object DateTimeStdlib {
             val tzObj = args.getOrNull(1)?.get()
             try {
                 createDateTimeObject(ctx, "DateTime", dtStr, tzObj)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 PhpValue.PhpBool.FALSE
             }
         },
@@ -281,7 +284,8 @@ object DateTimeStdlib {
             val tzObj = args.getOrNull(1)?.get()
             try {
                 createDateTimeObject(ctx, "DateTimeImmutable", dtStr, tzObj)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 PhpValue.PhpBool.FALSE
             }
         },
@@ -572,9 +576,25 @@ object DateTimeStdlib {
         return parseOffsetString(tz) ?: 0
     }
 
+    private val TZ_OFFSET_REGEX = Regex("^([+-])(\\d{2}):?(\\d{2})$")
+    private val ISO_DATETIME_REGEX = Regex(
+        "^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:[T ](\\d{1,2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d+))?)?)?(Z|[+-]\\d{2}:?\\d{2}|\\s+[A-Za-z/_]+)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SLASH_DATETIME_REGEX = Regex("^(\\d{1,4})/(\\d{1,2})/(\\d{1,4})(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?$")
+    private val RFC_DATETIME_REGEX = Regex(
+        "^(?:[A-Za-z]+,\\s*)?(\\d{1,2})\\s+([A-Za-z]+)\\s+(\\d{2,4})(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?(?:\\s+(Z|GMT|UTC|[+-]\\d{2}:?\\d{2}))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val RELATIVE_TOKEN_REGEX = Regex(
+        "(?:(next|last|previous|this)\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|year)\\b)|(?:([+-]?\\d+)\\s*(years|year|months|month|weeks|week|days|day|hours|hour|minutes|minute|mins|min|seconds|second|secs|sec)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+    private val ISO_INTERVAL_REGEX = Regex("^P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?$")
+
     private fun parseOffsetString(tz: String): Int? {
         if (tz == "Z" || tz.equals("UTC", ignoreCase = true) || tz.equals("GMT", ignoreCase = true)) return 0
-        val m = Regex("^([+-])(\\d{2}):?(\\d{2})$").matchEntire(tz.trim()) ?: return null
+        val m = TZ_OFFSET_REGEX.matchEntire(tz.trim()) ?: return null
         val sign = if (m.groupValues[1] == "-") -1 else 1
         val hours = m.groupValues[2].toInt()
         val mins = m.groupValues[3].toInt()
@@ -784,11 +804,7 @@ object DateTimeStdlib {
         }
 
         // ISO-8601 / SQL datetime: YYYY-MM-DD([T ]HH:MM(:SS(.ffffff)?)?)?(Z|[+-]HH:MM)?
-        val isoRegex = Regex(
-            "^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:[T ](\\d{1,2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d+))?)?)?(Z|[+-]\\d{2}:?\\d{2}|\\s+[A-Za-z/_]+)?$",
-            RegexOption.IGNORE_CASE
-        )
-        isoRegex.matchEntire(input)?.let { m ->
+        ISO_DATETIME_REGEX.matchEntire(input)?.let { m ->
             val y = m.groupValues[1].toInt()
             val mon = m.groupValues[2].toInt()
             val d = m.groupValues[3].toInt()
@@ -803,8 +819,7 @@ object DateTimeStdlib {
         }
 
         // Slash / US format: YYYY/MM/DD or MM/DD/YYYY
-        val slashRegex = Regex("^(\\d{1,4})/(\\d{1,2})/(\\d{1,4})(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?$")
-        slashRegex.matchEntire(input)?.let { m ->
+        SLASH_DATETIME_REGEX.matchEntire(input)?.let { m ->
             val p1 = m.groupValues[1].toInt()
             val p2 = m.groupValues[2].toInt()
             val p3 = m.groupValues[3].toInt()
@@ -816,11 +831,7 @@ object DateTimeStdlib {
         }
 
         // Named month format: "15 Aug 2005 15:52:01 +0000" or "Mon, 15 Aug 2005 15:52:01 +0000"
-        val rfcRegex = Regex(
-            "^(?:[A-Za-z]+,\\s*)?(\\d{1,2})\\s+([A-Za-z]+)\\s+(\\d{2,4})(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?(?:\\s+(Z|GMT|UTC|[+-]\\d{2}:?\\d{2}))?$",
-            RegexOption.IGNORE_CASE
-        )
-        rfcRegex.matchEntire(input)?.let { m ->
+        RFC_DATETIME_REGEX.matchEntire(input)?.let { m ->
             val d = m.groupValues[1].toInt()
             val mon = parseMonthName(m.groupValues[2]) ?: return null
             val y = normalizeTwoDigitYear(m.groupValues[3].toInt())
@@ -835,9 +846,8 @@ object DateTimeStdlib {
         // Relative expressions: e.g. "+1 day", "-2 weeks", "+3 months +4 hours", "next Monday", "last Friday"
         var working = baseCivil.copy()
         var matchedAny = false
-        val tokenRegex = Regex("(?:(next|last|previous|this)\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|year)\\b)|(?:([+-]?\\d+)\\s*(years|year|months|month|weeks|week|days|day|hours|hour|minutes|minute|mins|min|seconds|second|secs|sec)\\b)", RegexOption.IGNORE_CASE)
         var consumedEnd = 0
-        for (match in tokenRegex.findAll(input)) {
+        for (match in RELATIVE_TOKEN_REGEX.findAll(input)) {
             val between = input.substring(consumedEnd, match.range.first).trim()
             if (between.isNotEmpty()) break
             matchedAny = true
@@ -951,8 +961,7 @@ object DateTimeStdlib {
         if (y in 0..69) 2000 + y else if (y in 70..99) 1900 + y else y
 
     private fun parseIsoInterval(spec: String): DateIntervalData? {
-        val m = Regex("^P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?$")
-            .matchEntire(spec.trim()) ?: return null
+        val m = ISO_INTERVAL_REGEX.matchEntire(spec.trim()) ?: return null
         val y = m.groupValues[1].toIntOrNull() ?: 0
         val mon = m.groupValues[2].toIntOrNull() ?: 0
         val w = m.groupValues[3].toIntOrNull() ?: 0

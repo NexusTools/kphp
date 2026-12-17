@@ -7,7 +7,15 @@ import com.nexustools.knode.gradle.KNodeSymlinkPreservingCopy
 import org.gradle.api.Action
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.Directory
+import org.gradle.api.file.RegularFile
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.CommandLineArgumentProvider
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeCacheApi
@@ -24,13 +32,69 @@ import java.util.Locale
 /**
  * Hooks Desktop Kotlin/Native `EXECUTABLE` and `TEST` [KotlinNativeLink] tasks to build modular
  * `kphp` and `kphp-ext-*` shared libraries via [KphpBuildNativeSharedLibsTask], inject
- * `-Xcached-library` flags for Stage A dynamic caches, and stage `.dll`/`.so`/`.dylib` (without
- * `.dll.a` import libraries) beside the output binary.
+ * `-Xcached-library` flags for Stage A dynamic caches via [CommandLineArgumentProvider], and
+ * stage `.dll`/`.so`/`.dylib` (without `.dll.a` import libraries) beside the output binary.
  *
  * Non-desktop targets (`android`, `ios*`, `js`, `wasmJs`, `jvm`) are explicitly untouched so they
  * remain single portable packages/JARs.
  */
 class KphpNativeSharedLinkHook {
+    internal class NativeSharedLinkArgumentProvider(
+        @get:InputFiles
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        val sharedLibsDir: Provider<Directory>,
+        @get:InputFile
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        val manifestFile: Provider<RegularFile>,
+        @get:Input
+        val targetName: String,
+        @get:Input
+        val isOptimized: Boolean
+    ) : CommandLineArgumentProvider {
+        override fun asArguments(): Iterable<String> {
+            val out = mutableListOf<String>()
+            val manifest = manifestFile.get().asFile
+            if (manifest.isFile) {
+                manifest.readLines(StandardCharsets.UTF_8)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .forEach { line ->
+                        val tabParts = line.split('\t', limit = 2)
+                        if (tabParts.size == 2) {
+                            if (tabParts[0] == KNodeBuildNativeSharedLibsTask.EXTRA_LINK_LIB_MARKER) {
+                                out.add("-linker-option")
+                                out.add(tabParts[1])
+                            } else {
+                                out.add("-Xcached-library=${tabParts[0]},${tabParts[1]}")
+                            }
+                        } else if (line.contains('=')) {
+                            out.add("-Xcached-library=$line")
+                        }
+                    }
+            }
+
+            val shim = KNodeKonanCompilerShim()
+            val hostKonan = KNodeKonanCompilerShim.hostKonanTargetName()
+            out.add(
+                "-Xoverride-konan-properties=${shim.buildKonanOverrideArg(hostKonan, targetName, includeLinuxLinkerOverride = true)}"
+            )
+            if (KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)) {
+                out.add("-linker-option")
+                out.add("-Wl,--allow-multiple-definition")
+                out.add("-linker-option")
+                out.add("-Wl,--gc-sections")
+                for (winLib in KNodeBuildNativeSharedLibsTask.WINDOWS_SYSTEM_LIBS) {
+                    out.add("-linker-option")
+                    out.add("-l$winLib")
+                }
+            }
+            if (isOptimized) {
+                out.add("-Xbinary=enableReleaseBinaryCache=true")
+            }
+            return out
+        }
+    }
+
     @OptIn(KotlinNativeCacheApi::class)
     fun configureProject(project: Project, extension: KphpGradleExtension) {
         if (!extension.splitNativeSharedLibs) return
@@ -41,13 +105,14 @@ class KphpNativeSharedLinkHook {
         val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java) ?: return
         val gradleUserHomePathValue = project.gradle.gradleUserHomeDir.absolutePath
         val buildDirProp = project.layout.buildDirectory
+        val providers = project.providers
 
-        val konanHomeDefault = NativeCompilerDownloader(project).compilerDirectory.absolutePath
+        val konanHomeDefault = project.provider { NativeCompilerDownloader(project).compilerDirectory.absolutePath }
         val konanDataDirDefault = System.getenv("KONAN_DATA_DIR")?.takeIf { it.isNotBlank() }
             ?: File(System.getProperty("user.home"), ".konan").absolutePath
-        val resolvedKonanHomeProvider = project.providers.gradleProperty("kotlin.native.home")
+        val resolvedKonanHomeProvider = providers.gradleProperty("kotlin.native.home")
             .orElse(konanHomeDefault)
-        val resolvedKonanDataDirProvider = project.providers.gradleProperty("konan.data.dir")
+        val resolvedKonanDataDirProvider = providers.gradleProperty("konan.data.dir")
             .orElse(konanDataDirDefault)
 
         kmp.targets.withType(KotlinNativeTarget::class.java).configureEach {
@@ -81,10 +146,10 @@ class KphpNativeSharedLinkHook {
                     inputKlibs.from(binary.compilation.compileDependencyFiles)
                     konanTarget.set(targetName)
                     lazyLoadModules.set(extension.lazyLoadExtensions)
-                    optimized.set(project.provider { binary.optimized })
-                    debuggable.set(project.provider { binary.debuggable })
+                    optimized.set(providers.provider { binary.optimized })
+                    debuggable.set(providers.provider { binary.debuggable })
                     includedModuleStems.set(emptySet())
-                    includedKphpExtensions.set(project.provider { extension.includedExtensions.toSet() })
+                    includedKphpExtensions.set(providers.provider { extension.includedExtensions.toSet() })
                     bundleJitDynamoIntoCore.set(extension.bundleJitDynamoIntoCore)
                     konanHomePath.set(resolvedKonanHomeProvider)
                     konanDataDirPath.set(resolvedKonanDataDirProvider)
@@ -105,29 +170,28 @@ class KphpNativeSharedLinkHook {
                     if (taskExtras.has(EXTRA_TASK_CONFIGURED)) return@configure
                     taskExtras.set(EXTRA_TASK_CONFIGURED, true)
 
-                    val konanHomeProvider = readKonanHomeProvider(linkTask, resolvedKonanHomeProvider)
-                    val konanDataDirProvider = readKonanDataDirProvider(linkTask, resolvedKonanDataDirProvider)
-
                     linkTask.dependsOn(sharedLibsTask)
                     linkTask.inputs.files(sharedLibsDirProvider)
                     linkTask.inputs.file(manifestFileProvider)
 
                     val isOptimized = linkTask.optimized
+                    val argProvider = NativeSharedLinkArgumentProvider(
+                        sharedLibsDir = sharedLibsDirProvider,
+                        manifestFile = manifestFileProvider,
+                        targetName = targetName,
+                        isOptimized = isOptimized
+                    )
+                    linkTask.toolOptions.freeCompilerArgs.addAll(
+                        providers.provider { argProvider.asArguments().toList() }
+                    )
+
                     val outFileProvider = linkTask.outputFile
                     val destDirProvider = linkTask.destinationDirectory
-
-                    linkTask.setActions(emptyList())
                     linkTask.doLast(
                         Action<Task> {
-                            executeDynamicSharedLink(
-                                linkTask = this as KotlinNativeLink,
+                            stageSharedLibraries(
                                 targetName = targetName,
-                                isOptimized = isOptimized,
-                                konanHomeDir = File(konanHomeProvider.get()),
-                                konanDataDir = konanDataDirProvider.orNull?.takeIf { it.isNotBlank() }?.let { File(it) },
-                                gradleUserHomePathValue = gradleUserHomePathValue,
                                 sharedLibsDir = sharedLibsDirProvider.get().asFile,
-                                manifestFile = manifestFileProvider.get().asFile,
                                 outFile = outFileProvider.get(),
                                 destDir = destDirProvider.get().asFile
                             )
@@ -138,84 +202,13 @@ class KphpNativeSharedLinkHook {
         }
     }
 
-    private fun executeDynamicSharedLink(
-        linkTask: KotlinNativeLink,
+    private fun stageSharedLibraries(
         targetName: String,
-        isOptimized: Boolean,
-        konanHomeDir: File,
-        konanDataDir: File?,
-        gradleUserHomePathValue: String,
         sharedLibsDir: File,
-        manifestFile: File,
         outFile: File,
         destDir: File
     ) {
-        val baseArgs = buildBaseCompilerArgs(linkTask)
-        val filteredArgs = mutableListOf<String>()
-        var skipNext = false
-        for (arg in baseArgs) {
-            if (skipNext) {
-                skipNext = false
-                continue
-            }
-            when {
-                arg == "-Xcached-library" ||
-                    arg == "-Xcache-directory" ||
-                    arg == "-Xauto-cache-from" ||
-                    arg == "-Xoverride-konan-properties" -> skipNext = true
-                arg.startsWith("-Xcached-library=") ||
-                    arg.startsWith("-Xcache-directory=") ||
-                    arg.startsWith("-Xauto-cache-from=") ||
-                    arg.startsWith("-Xoverride-konan-properties=") ||
-                    arg == "-Xmake-per-file-cache" -> Unit
-                else -> filteredArgs.add(arg)
-            }
-        }
-
-        if (manifestFile.isFile) {
-            manifestFile.readLines(Charsets.UTF_8)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .forEach { line ->
-                    val parts = line.split('\t', limit = 2)
-                    if (parts.size == 2) {
-                        filteredArgs.add("-Xcached-library=${parts[0]},${parts[1]}")
-                    }
-                }
-        }
-
-        val shim = KNodeKonanCompilerShim()
-        val hostKonan = KNodeKonanCompilerShim.hostKonanTargetName()
-        filteredArgs.add(
-            "-Xoverride-konan-properties=${shim.buildKonanOverrideArg(hostKonan, targetName, includeLinuxLinkerOverride = true)}"
-        )
-        if (KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)) {
-            filteredArgs.add("-linker-option")
-            filteredArgs.add("-Wl,--allow-multiple-definition")
-            filteredArgs.add("-linker-option")
-            filteredArgs.add("-Wl,--gc-sections")
-            for (winLib in KNodeBuildNativeSharedLibsTask.WINDOWS_SYSTEM_LIBS) {
-                filteredArgs.add("-linker-option")
-                filteredArgs.add("-l$winLib")
-            }
-        }
-        if (isOptimized) {
-            filteredArgs.add("-Xbinary=enableReleaseBinaryCache=true")
-        }
-
-        outFile.parentFile?.mkdirs()
         destDir.mkdirs()
-        if (outFile.exists()) outFile.delete()
-
-        val shimDir = File(gradleUserHomePathValue, "caches/kphp-native-shared/shims/${konanHomeDir.name}")
-        val shimJar = shim.ensureShimJar(konanHomeDir, shimDir)
-        shim.runKonanc(
-            konanHomeDir = konanHomeDir,
-            shimJar = shimJar,
-            konanDataDir = konanDataDir,
-            args = filteredArgs
-        )
-
         val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(targetName)
         val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)
 
@@ -241,69 +234,6 @@ class KphpNativeSharedLinkHook {
 
         if (isMac && outFile.isFile) {
             KNodeBuildNativeSharedLibsTask.signMacBinary(outFile)
-        }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun buildBaseCompilerArgs(linkTask: KotlinNativeLink): List<String> {
-        val ctxClass = Class.forName(
-            "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer\$CreateCompilerArgumentsContext"
-        )
-        val companionObj = ctxClass.getField("Companion").get(null)
-        val defaultCtx = companionObj.javaClass.getMethod("getDefault").invoke(companionObj)
-        val argsObj = linkTask.javaClass.getMethod("createCompilerArguments", ctxClass).invoke(linkTask, defaultCtx)
-        val commonToolArgsClass = Class.forName("org.jetbrains.kotlin.cli.common.arguments.CommonToolArguments")
-        val argUtilsClass = Class.forName("org.jetbrains.kotlin.compilerRunner.ArgumentUtils")
-        return argUtilsClass.getMethod("convertArgumentsToStringList", commonToolArgsClass)
-            .invoke(null, argsObj) as List<String>
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun readKonanHomeProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
-        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
-            it.name == "getKonanHome" && it.parameterCount == 0
-        }
-        if (legacyMethod != null) {
-            return (legacyMethod.invoke(linkTask) as Provider<String>).orElse(fallback)
-        }
-        val npMethod = linkTask.javaClass.methods.firstOrNull {
-            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
-        }
-        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
-        return if (npProvider != null) {
-            npProvider.flatMap { np ->
-                val bundleMethod = np.javaClass.methods.firstOrNull {
-                    it.parameterCount == 0 && (it.name == "getBundleDirectory" || it.name.startsWith("getBundleDirectory\$"))
-                }
-                (bundleMethod?.invoke(np) as? Provider<String>) ?: fallback
-            }.orElse(fallback)
-        } else {
-            fallback
-        }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun readKonanDataDirProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
-        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
-            it.name == "getKonanDataDir" && it.parameterCount == 0
-        }
-        if (legacyMethod != null) {
-            val raw = legacyMethod.invoke(linkTask) as Provider<*>
-            return raw.map { it.toString() }.orElse(fallback)
-        }
-        val npMethod = linkTask.javaClass.methods.firstOrNull {
-            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
-        }
-        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
-        return if (npProvider != null) {
-            npProvider.flatMap { np ->
-                val ddMethod = np.javaClass.methods.firstOrNull {
-                    it.name == "getKonanDataDir" && it.parameterCount == 0
-                }
-                (ddMethod?.invoke(np) as? Provider<*>)?.map { it.toString() } ?: fallback
-            }.orElse(fallback)
-        } else {
-            fallback
         }
     }
 

@@ -14,6 +14,7 @@ import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
 import com.nexustools.kphp.runtime.PhpException
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -21,6 +22,7 @@ import com.nexustools.kphp.runtime.PhpMethodMeta
 import com.nexustools.kphp.runtime.PhpPropertyMeta
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `xml` extension providing `SimpleXMLElement`, `SimpleXMLIterator`, full `DOMDocument` /
@@ -86,18 +88,43 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -109,13 +136,16 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -410,7 +440,25 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                     val loc = (args.getOrNull(1)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     wrapNodeList(ctx, el.getElementsByTagNameNS(ns, loc))
                 },
-                "setidattribute" to PhpMethodMeta("setIdAttribute", PhpVisibility.PUBLIC) { _, _, _ -> PhpValue.PhpNull }
+                "setidattribute" to PhpMethodMeta("setIdAttribute", PhpVisibility.PUBLIC) { ctx, self, args ->
+                    val el = self?.nativeData as? XmlNodeModel ?: return@PhpMethodMeta PhpValue.PhpNull
+                    val name = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
+                    val isId = args.getOrNull(1)?.get()?.isTruthy() == true
+                    if (!el.setIdAttribute(name, isId)) {
+                        ctx.triggerError("DOMElement::setIdAttribute(): Attribute '$name' not found", PhpError.E_WARNING)
+                    }
+                    PhpValue.PhpNull
+                },
+                "setidattributens" to PhpMethodMeta("setIdAttributeNS", PhpVisibility.PUBLIC) { ctx, self, args ->
+                    val el = self?.nativeData as? XmlNodeModel ?: return@PhpMethodMeta PhpValue.PhpNull
+                    val ns = args.getOrNull(0)?.get()?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)
+                    val localName = (args.getOrNull(1)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
+                    val isId = args.getOrNull(2)?.get()?.isTruthy() == true
+                    if (!el.setIdAttributeNS(ns, localName, isId)) {
+                        ctx.triggerError("DOMElement::setIdAttributeNS(): Attribute '$localName' not found", PhpError.E_WARNING)
+                    }
+                    PhpValue.PhpNull
+                }
             )
         )
         registerClass(domElementMeta)
@@ -530,6 +578,7 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                     val source = try {
                         KNodeFs.readFileSync(ctx.resolveFilePath(path)).toByteArray().decodeToString()
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         ctx.triggerError("DOMDocument::load($path): ${t.message}", PhpError.E_WARNING)
                         return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     }
@@ -553,7 +602,8 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                     val path = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
                     val html = try {
                         KNodeFs.readFileSync(ctx.resolveFilePath(path)).toByteArray().decodeToString()
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         return@PhpMethodMeta PhpValue.PhpBool.FALSE
                     }
                     val parsedDom = DomHandler.parseDocument(html, HtmlParserOptions(xmlMode = false, decodeEntities = true))
@@ -657,7 +707,7 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                 "getelementbyid" to PhpMethodMeta("getElementById", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val doc = self?.nativeData as? XmlNodeModel ?: return@PhpMethodMeta PhpValue.PhpNull
                     val id = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
-                    val match = doc.getElementsByTagName("*").firstOrNull { it.getAttribute("id") == id }
+                    val match = doc.getElementById(id)
                     if (match != null) wrapDomNode(ctx, match) else PhpValue.PhpNull
                 },
                 "importnode" to PhpMethodMeta("importNode", PhpVisibility.PUBLIC) { ctx, self, args ->
@@ -990,7 +1040,8 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                 val opts = args.getOrNull(2)?.get()?.toPhpInt()?.toInt() ?: 0
                 val xml = try {
                     KNodeFs.readFileSync(ctx.resolveFilePath(path)).toByteArray().decodeToString()
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                     return@PhpFunction PhpValue.PhpBool.FALSE
                 }
                 val doc = parseXmlWithLibXml(ctx, xml, opts, path) ?: return@PhpFunction PhpValue.PhpBool.FALSE
@@ -1146,11 +1197,14 @@ class XmlExtension : PhpExtension(), KphpExtensionProvider {
                     for (entry in parsed.first) append(entry)
                 }
                 args.getOrNull(2)?.set(outArr)
-                val indexMap = PhpValue.PhpArray()
+                val builders = LinkedHashMap<String, PhpValue.PhpArray>()
                 parsed.first.forEachIndexed { idx, entry ->
                     val tag = entry.get("tag")?.toPhpString() ?: ""
-                    val existing = indexMap.get(tag) as? PhpValue.PhpArray ?: PhpValue.PhpArray().also { indexMap[tag] = it }
-                    existing.append(PhpValue.PhpInt(idx.toLong()))
+                    builders.getOrPut(tag) { PhpValue.PhpArray() }.append(PhpValue.PhpInt(idx.toLong()))
+                }
+                val indexMap = PhpValue.PhpArray()
+                for ((tag, list) in builders) {
+                    indexMap[tag] = list
                 }
                 args.getOrNull(3)?.set(indexMap)
                 PhpValue.PhpInt(1L)

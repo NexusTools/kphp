@@ -9,6 +9,8 @@ import com.nexustools.kphp.compiler.KphpCompilerOptions
 import com.nexustools.kphp.optimizer.PhpFileLoader
 import com.nexustools.kphp.optimizer.StaticImportPolicy
 import com.nexustools.kphp.runtime.PhpEngine
+import com.nexustools.kphp.runtime.PhpExitSignal
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * `kphp-compile` CLI driver supporting Stage 1/Stage 2 ahead-of-time compilation,
@@ -89,10 +91,9 @@ class KphpCompileCli(
         val entry = entryFile
             ?: return KphpCliResult(1, "", "No PHP entrypoint specified.\n")
 
-        val engine = engineFactory()
         val options = KphpCompilerOptions(
             tier = explicitTier,
-            allowInterpreterFallback = explicitTier == null,
+            allowInterpreterFallback = false,
             importPolicy = StaticImportPolicy.HYBRID_BOUNDARY,
             optimizeStage1 = true,
             optimizeStage2 = stage2,
@@ -105,36 +106,38 @@ class KphpCompileCli(
             bundleTarget = bundleTarget,
             optimizationLevel = optLevel
         )
-        val compiler = KphpCompiler(engine = engine, options = options)
-        compiler.loadBundledExtensions()
-        for (extSpec in extensionPaths) {
-            KphpCli.loadExtensionSpec(compiler, extSpec)
-        }
 
-        return try {
-            val compiled = compiler.compileFile(entryFilePath = entry, fileLoader = fileLoader)
+        return engineFactory().use { engine ->
             try {
-                val bundle = compiler.emitModuleBundle(compiled, outputPath, options)
-                out.appendLine("Compiled $entry")
-                out.appendLine("  target=${bundle.target} tier=${compiled.tier} opt=${optLevel.name} noop=${compiled.isNoop}")
-                out.appendLine("  binaries=${bundle.binaryEntries.size} sources=${bundle.textSources.size}")
-                if (outputPath.isNotBlank()) {
-                    out.appendLine("  output=$outputPath")
+                val compiler = KphpCompiler(engine = engine, options = options)
+                compiler.loadBundledExtensions()
+                for (extSpec in extensionPaths) {
+                    KphpCli.loadExtensionSpec(compiler, extSpec)
                 }
-                KphpCliResult(
-                    exitCode = 0,
-                    stdout = out.toString(),
-                    stderr = err.toString(),
-                    isNoop = compiled.isNoop
-                )
-            } finally {
-                compiled.close()
+
+                val compiled = compiler.compileFile(entryFilePath = entry, fileLoader = fileLoader)
+                try {
+                    val bundle = compiler.emitModuleBundle(compiled, outputPath, options)
+                    out.appendLine("Compiled $entry")
+                    out.appendLine("  target=${bundle.target} tier=${compiled.tier} opt=${optLevel.name} noop=${compiled.isNoop}")
+                    out.appendLine("  binaries=${bundle.binaryEntries.size} sources=${bundle.textSources.size}")
+                    if (outputPath.isNotBlank()) {
+                        out.appendLine("  output=$outputPath")
+                    }
+                    KphpCliResult(
+                        exitCode = 0,
+                        stdout = out.toString(),
+                        stderr = err.toString(),
+                        isNoop = compiled.isNoop
+                    )
+                } finally {
+                    compiled.close()
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                err.appendLine("Compilation error: ${t.message ?: t::class.simpleName}")
+                KphpCliResult(1, out.toString(), err.toString())
             }
-        } catch (t: Throwable) {
-            err.appendLine("Compilation error: ${t.message ?: t::class.simpleName}")
-            KphpCliResult(1, out.toString(), err.toString())
-        } finally {
-            engine.close()
         }
     }
 

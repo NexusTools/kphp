@@ -18,6 +18,7 @@ class PhpLexer(
     private val stateStack: MutableList<StateEntry> = mutableListOf(StateEntry(PhpLexerState.INITIAL))
     private val pendingTokens: ArrayDeque<PhpToken> = ArrayDeque()
     private var halted: Boolean = false
+    private var cachedEofToken: PhpToken? = null
 
     private data class StateEntry(
         val state: PhpLexerState,
@@ -46,14 +47,34 @@ class PhpLexer(
         offset = endOffset.coerceIn(0, source.length)
         pendingTokens.clear()
         halted = true
+        cachedEofToken = null
+    }
+
+    private fun eofToken(): PhpToken {
+        cachedEofToken?.let { return it }
+        return PhpToken(PhpTokenType.EOF, "", "", pointSpan()).also { cachedEofToken = it }
     }
 
     fun nextToken(): PhpToken {
         if (pendingTokens.isNotEmpty()) {
             return pendingTokens.removeFirst()
         }
-        if (halted || offset >= source.length) {
-            return PhpToken(PhpTokenType.EOF, "", "", pointSpan())
+        if (halted) {
+            return eofToken()
+        }
+        if (offset >= source.length) {
+            return when (currentState) {
+                PhpLexerState.DOUBLE_QUOTES -> lexQuotedBody(isBacktick = false)
+                PhpLexerState.BACKTICK -> lexQuotedBody(isBacktick = true)
+                PhpLexerState.VAR_OFFSET -> lexVarOffset()
+                PhpLexerState.LOOKING_FOR_PROPERTY -> {
+                    stateStack.removeAt(stateStack.lastIndex)
+                    nextToken()
+                }
+                PhpLexerState.CURLY_INTERP ->
+                    throw PhpParseException("Unterminated string interpolation", pointSpan())
+                else -> eofToken()
+            }
         }
 
         return when (currentState) {
@@ -72,16 +93,30 @@ class PhpLexer(
         val startOffset = offset
         val startLine = line
         val startCol = column
-        val sb = StringBuilder()
 
         while (offset < source.length) {
+            val ltIdx = source.indexOf('<', offset)
+            if (ltIdx < 0) {
+                advanceRange(offset, source.length)
+                val html = source.substring(startOffset, offset)
+                return PhpToken(
+                    type = PhpTokenType.INLINE_HTML,
+                    lexeme = html,
+                    value = html,
+                    span = makeSpan(startLine, startCol, startOffset)
+                )
+            }
+            if (ltIdx > offset) {
+                advanceRange(offset, ltIdx)
+            }
             val tag = matchOpenTagAt(offset)
             if (tag != null) {
-                if (sb.isNotEmpty()) {
+                if (offset > startOffset) {
+                    val html = source.substring(startOffset, offset)
                     return PhpToken(
                         type = PhpTokenType.INLINE_HTML,
-                        lexeme = sb.toString(),
-                        value = sb.toString(),
+                        lexeme = html,
+                        value = html,
                         span = makeSpan(startLine, startCol, startOffset)
                     )
                 }
@@ -98,18 +133,19 @@ class PhpLexer(
                     span = makeSpan(tagStartLine, tagStartCol, tagStartOffset)
                 )
             }
-            sb.append(advanceChar())
+            advanceChar()
         }
 
-        if (sb.isNotEmpty()) {
+        if (offset > startOffset) {
+            val html = source.substring(startOffset, offset)
             return PhpToken(
                 type = PhpTokenType.INLINE_HTML,
-                lexeme = sb.toString(),
-                value = sb.toString(),
+                lexeme = html,
+                value = html,
                 span = makeSpan(startLine, startCol, startOffset)
             )
         }
-        return PhpToken(PhpTokenType.EOF, "", "", pointSpan())
+        return eofToken()
     }
 
     private fun matchOpenTagAt(pos: Int): String? {
@@ -135,7 +171,7 @@ class PhpLexer(
     private fun lexScripting(): PhpToken {
         skipWhitespaceAndComments()
         if (offset >= source.length) {
-            return PhpToken(PhpTokenType.EOF, "", "", pointSpan())
+            return eofToken()
         }
 
         val startOffset = offset
@@ -226,8 +262,8 @@ class PhpLexer(
                 while (offset < source.length && isIdentPart(source[offset])) {
                     advanceChar()
                 }
-                val varName = source.substring(nameStart, offset)
-                val lexeme = "$$varName"
+                val lexeme = source.substring(startOffset, offset)
+                val varName = lexeme.substring(1)
                 return PhpToken(PhpTokenType.VARIABLE, lexeme, varName, makeSpan(startLine, startCol, startOffset))
             }
             advanceChar()
@@ -246,8 +282,7 @@ class PhpLexer(
             }
             val ident = source.substring(startOffset, offset)
             val span = makeSpan(startLine, startCol, startOffset)
-            // yield from? No, `yield` is KW_YIELD, `from` is handled contextually by parser
-            val type = KEYWORDS[ident.lowercase()] ?: PhpTokenType.IDENT
+            val type = matchKeyword(source, startOffset, offset)
             return PhpToken(type, ident, ident, span)
         }
 
@@ -304,33 +339,39 @@ class PhpLexer(
         isBinary: Boolean
     ): PhpToken {
         advanceChar() // opening '
-        val sb = StringBuilder()
+        val contentStart = offset
+        var sb: StringBuilder? = null
         while (offset < source.length) {
             val c = advanceChar()
             when (c) {
                 '\\' -> {
+                    val buf = sb ?: StringBuilder(32).apply {
+                        append(source, contentStart, offset - 1)
+                        sb = this
+                    }
                     if (offset < source.length) {
                         val next = source[offset]
                         if (next == '\\' || next == '\'') {
-                            sb.append(advanceChar())
+                            buf.append(advanceChar())
                         } else {
-                            sb.append('\\')
+                            buf.append('\\')
                         }
                     } else {
-                        sb.append('\\')
+                        buf.append('\\')
                     }
                 }
                 '\'' -> {
                     val lexeme = source.substring(startOffset, offset)
+                    val value = sb?.toString() ?: source.substring(contentStart, offset - 1)
                     return PhpToken(
                         type = PhpTokenType.STRING_LITERAL,
                         lexeme = lexeme,
-                        value = sb.toString(),
+                        value = value,
                         span = makeSpan(startLine, startCol, startOffset),
                         isBinaryString = isBinary
                     )
                 }
-                else -> sb.append(c)
+                else -> sb?.append(c)
             }
         }
         throw PhpParseException("Unterminated single-quoted string literal", makeSpan(startLine, startCol, startOffset))
@@ -345,23 +386,31 @@ class PhpLexer(
         advanceChar() // opening "
         // Fast path: check if there is any interpolation before closing "
         if (!hasInterpolationInDoubleQuoted(offset)) {
-            val sb = StringBuilder()
+            val contentStart = offset
+            var sb: StringBuilder? = null
             while (offset < source.length) {
                 val c = source[offset]
                 if (c == '"') {
                     advanceChar()
+                    val lexeme = source.substring(startOffset, offset)
+                    val value = sb?.toString() ?: source.substring(contentStart, offset - 1)
                     return PhpToken(
                         type = PhpTokenType.STRING_LITERAL,
-                        lexeme = source.substring(startOffset, offset),
-                        value = sb.toString(),
+                        lexeme = lexeme,
+                        value = value,
                         span = makeSpan(startLine, startCol, startOffset),
                         isBinaryString = isBinary
                     )
                 }
                 if (c == '\\') {
-                    sb.append(readDoubleQuoteEscape(allowBacktick = false))
+                    val buf = sb ?: StringBuilder(32).apply {
+                        append(source, contentStart, offset)
+                        sb = this
+                    }
+                    buf.append(readDoubleQuoteEscape(allowBacktick = false))
                 } else {
-                    sb.append(advanceChar())
+                    val ch = advanceChar()
+                    sb?.append(ch)
                 }
             }
             throw PhpParseException("Unterminated double-quoted string literal", makeSpan(startLine, startCol, startOffset))
@@ -986,7 +1035,7 @@ class PhpLexer(
         }
 
         val lexeme = source.substring(startOffset, offset)
-        val clean = lexeme.replace("_", "")
+        val clean = if (lexeme.indexOf('_') >= 0) lexeme.replace("_", "") else lexeme
         val span = makeSpan(startLine, startCol, startOffset)
         if (isFloat) {
             return PhpToken(PhpTokenType.FLOAT_LITERAL, lexeme, clean, span)
@@ -1010,7 +1059,7 @@ class PhpLexer(
 
         val intVal = clean.toLongOrNull()
         return if (intVal != null) {
-            PhpToken(PhpTokenType.INT_LITERAL, lexeme, intVal.toString(), span)
+            PhpToken(PhpTokenType.INT_LITERAL, lexeme, clean, span)
         } else {
             PhpToken(PhpTokenType.FLOAT_LITERAL, lexeme, clean, span)
         }
@@ -1037,84 +1086,90 @@ class PhpLexer(
         }
     }
 
+    private fun emitOp(
+        type: PhpTokenType,
+        lexeme: String,
+        count: Int,
+        startLine: Int,
+        startCol: Int,
+        startOffset: Int
+    ): PhpToken {
+        advanceBy(count)
+        return PhpToken(type, lexeme, lexeme, makeSpan(startLine, startCol, startOffset))
+    }
+
     private fun lexOperatorOrPunctuation(startLine: Int, startCol: Int, startOffset: Int): PhpToken {
         val c0 = source[offset]
         val c1 = peek(1)
         val c2 = peek(2)
 
-        fun emit(type: PhpTokenType, count: Int): PhpToken {
-            val lexeme = source.substring(startOffset, startOffset + count)
-            advanceBy(count)
-            return PhpToken(type, lexeme, lexeme, makeSpan(startLine, startCol, startOffset))
-        }
-
         // 3-char operators
-        if (c0 == '.' && c1 == '.' && c2 == '.') return emit(PhpTokenType.ELLIPSIS, 3)
-        if (c0 == '=' && c1 == '=' && c2 == '=') return emit(PhpTokenType.IDENTICAL, 3)
-        if (c0 == '!' && c1 == '=' && c2 == '=') return emit(PhpTokenType.NOT_IDENTICAL, 3)
-        if (c0 == '<' && c1 == '=' && c2 == '>') return emit(PhpTokenType.SPACESHIP, 3)
-        if (c0 == '?' && c1 == '-' && c2 == '>') return emit(PhpTokenType.NULLSAFE_ARROW, 3)
-        if (c0 == '?' && c1 == '?' && c2 == '=') return emit(PhpTokenType.COALESCE_ASSIGN, 3)
-        if (c0 == '*' && c1 == '*' && c2 == '=') return emit(PhpTokenType.POW_ASSIGN, 3)
-        if (c0 == '<' && c1 == '<' && c2 == '=') return emit(PhpTokenType.SHIFT_LEFT_ASSIGN, 3)
-        if (c0 == '>' && c1 == '>' && c2 == '=') return emit(PhpTokenType.SHIFT_RIGHT_ASSIGN, 3)
+        if (c0 == '.' && c1 == '.' && c2 == '.') return emitOp(PhpTokenType.ELLIPSIS, "...", 3, startLine, startCol, startOffset)
+        if (c0 == '=' && c1 == '=' && c2 == '=') return emitOp(PhpTokenType.IDENTICAL, "===", 3, startLine, startCol, startOffset)
+        if (c0 == '!' && c1 == '=' && c2 == '=') return emitOp(PhpTokenType.NOT_IDENTICAL, "!==", 3, startLine, startCol, startOffset)
+        if (c0 == '<' && c1 == '=' && c2 == '>') return emitOp(PhpTokenType.SPACESHIP, "<=>", 3, startLine, startCol, startOffset)
+        if (c0 == '?' && c1 == '-' && c2 == '>') return emitOp(PhpTokenType.NULLSAFE_ARROW, "?->", 3, startLine, startCol, startOffset)
+        if (c0 == '?' && c1 == '?' && c2 == '=') return emitOp(PhpTokenType.COALESCE_ASSIGN, "??=", 3, startLine, startCol, startOffset)
+        if (c0 == '*' && c1 == '*' && c2 == '=') return emitOp(PhpTokenType.POW_ASSIGN, "**=", 3, startLine, startCol, startOffset)
+        if (c0 == '<' && c1 == '<' && c2 == '=') return emitOp(PhpTokenType.SHIFT_LEFT_ASSIGN, "<<=", 3, startLine, startCol, startOffset)
+        if (c0 == '>' && c1 == '>' && c2 == '=') return emitOp(PhpTokenType.SHIFT_RIGHT_ASSIGN, ">>=", 3, startLine, startCol, startOffset)
 
         // 2-char operators
-        if (c0 == ':' && c1 == ':') return emit(PhpTokenType.DOUBLE_COLON, 2)
-        if (c0 == '-' && c1 == '>') return emit(PhpTokenType.ARROW, 2)
-        if (c0 == '=' && c1 == '>') return emit(PhpTokenType.DOUBLE_ARROW, 2)
-        if (c0 == '*' && c1 == '*') return emit(PhpTokenType.POW, 2)
-        if (c0 == '+' && c1 == '+') return emit(PhpTokenType.PLUS_PLUS, 2)
-        if (c0 == '-' && c1 == '-') return emit(PhpTokenType.MINUS_MINUS, 2)
-        if (c0 == '<' && c1 == '<') return emit(PhpTokenType.SHIFT_LEFT, 2)
-        if (c0 == '>' && c1 == '>') return emit(PhpTokenType.SHIFT_RIGHT, 2)
-        if (c0 == '&' && c1 == '&') return emit(PhpTokenType.AMP_AMP, 2)
-        if (c0 == '|' && c1 == '|') return emit(PhpTokenType.PIPE_PIPE, 2)
-        if (c0 == '|' && c1 == '>') return emit(PhpTokenType.PIPE_OP, 2)
-        if (c0 == '?' && c1 == '?') return emit(PhpTokenType.COALESCE, 2)
-        if (c0 == '=' && c1 == '=') return emit(PhpTokenType.EQ, 2)
-        if (c0 == '!' && c1 == '=') return emit(PhpTokenType.NEQ, 2)
-        if (c0 == '<' && c1 == '>') return emit(PhpTokenType.NEQ, 2)
-        if (c0 == '<' && c1 == '=') return emit(PhpTokenType.LTE, 2)
-        if (c0 == '>' && c1 == '=') return emit(PhpTokenType.GTE, 2)
-        if (c0 == '+' && c1 == '=') return emit(PhpTokenType.PLUS_ASSIGN, 2)
-        if (c0 == '-' && c1 == '=') return emit(PhpTokenType.MINUS_ASSIGN, 2)
-        if (c0 == '*' && c1 == '=') return emit(PhpTokenType.STAR_ASSIGN, 2)
-        if (c0 == '/' && c1 == '=') return emit(PhpTokenType.SLASH_ASSIGN, 2)
-        if (c0 == '%' && c1 == '=') return emit(PhpTokenType.PERCENT_ASSIGN, 2)
-        if (c0 == '.' && c1 == '=') return emit(PhpTokenType.DOT_ASSIGN, 2)
-        if (c0 == '&' && c1 == '=') return emit(PhpTokenType.AMP_ASSIGN, 2)
-        if (c0 == '|' && c1 == '=') return emit(PhpTokenType.PIPE_ASSIGN, 2)
-        if (c0 == '^' && c1 == '=') return emit(PhpTokenType.CARET_ASSIGN, 2)
+        if (c0 == ':' && c1 == ':') return emitOp(PhpTokenType.DOUBLE_COLON, "::", 2, startLine, startCol, startOffset)
+        if (c0 == '-' && c1 == '>') return emitOp(PhpTokenType.ARROW, "->", 2, startLine, startCol, startOffset)
+        if (c0 == '=' && c1 == '>') return emitOp(PhpTokenType.DOUBLE_ARROW, "=>", 2, startLine, startCol, startOffset)
+        if (c0 == '*' && c1 == '*') return emitOp(PhpTokenType.POW, "**", 2, startLine, startCol, startOffset)
+        if (c0 == '+' && c1 == '+') return emitOp(PhpTokenType.PLUS_PLUS, "++", 2, startLine, startCol, startOffset)
+        if (c0 == '-' && c1 == '-') return emitOp(PhpTokenType.MINUS_MINUS, "--", 2, startLine, startCol, startOffset)
+        if (c0 == '<' && c1 == '<') return emitOp(PhpTokenType.SHIFT_LEFT, "<<", 2, startLine, startCol, startOffset)
+        if (c0 == '>' && c1 == '>') return emitOp(PhpTokenType.SHIFT_RIGHT, ">>", 2, startLine, startCol, startOffset)
+        if (c0 == '&' && c1 == '&') return emitOp(PhpTokenType.AMP_AMP, "&&", 2, startLine, startCol, startOffset)
+        if (c0 == '|' && c1 == '|') return emitOp(PhpTokenType.PIPE_PIPE, "||", 2, startLine, startCol, startOffset)
+        if (c0 == '|' && c1 == '>') return emitOp(PhpTokenType.PIPE_OP, "|>", 2, startLine, startCol, startOffset)
+        if (c0 == '?' && c1 == '?') return emitOp(PhpTokenType.COALESCE, "??", 2, startLine, startCol, startOffset)
+        if (c0 == '=' && c1 == '=') return emitOp(PhpTokenType.EQ, "==", 2, startLine, startCol, startOffset)
+        if (c0 == '!' && c1 == '=') return emitOp(PhpTokenType.NEQ, "!=", 2, startLine, startCol, startOffset)
+        if (c0 == '<' && c1 == '>') return emitOp(PhpTokenType.NEQ, "<>", 2, startLine, startCol, startOffset)
+        if (c0 == '<' && c1 == '=') return emitOp(PhpTokenType.LTE, "<=", 2, startLine, startCol, startOffset)
+        if (c0 == '>' && c1 == '=') return emitOp(PhpTokenType.GTE, ">=", 2, startLine, startCol, startOffset)
+        if (c0 == '+' && c1 == '=') return emitOp(PhpTokenType.PLUS_ASSIGN, "+=", 2, startLine, startCol, startOffset)
+        if (c0 == '-' && c1 == '=') return emitOp(PhpTokenType.MINUS_ASSIGN, "-=", 2, startLine, startCol, startOffset)
+        if (c0 == '*' && c1 == '=') return emitOp(PhpTokenType.STAR_ASSIGN, "*=", 2, startLine, startCol, startOffset)
+        if (c0 == '/' && c1 == '=') return emitOp(PhpTokenType.SLASH_ASSIGN, "/=", 2, startLine, startCol, startOffset)
+        if (c0 == '%' && c1 == '=') return emitOp(PhpTokenType.PERCENT_ASSIGN, "%=", 2, startLine, startCol, startOffset)
+        if (c0 == '.' && c1 == '=') return emitOp(PhpTokenType.DOT_ASSIGN, ".=", 2, startLine, startCol, startOffset)
+        if (c0 == '&' && c1 == '=') return emitOp(PhpTokenType.AMP_ASSIGN, "&=", 2, startLine, startCol, startOffset)
+        if (c0 == '|' && c1 == '=') return emitOp(PhpTokenType.PIPE_ASSIGN, "|=", 2, startLine, startCol, startOffset)
+        if (c0 == '^' && c1 == '=') return emitOp(PhpTokenType.CARET_ASSIGN, "^=", 2, startLine, startCol, startOffset)
 
         // 1-char operators & punctuation
         return when (c0) {
-            '(' -> emit(PhpTokenType.LPAREN, 1)
-            ')' -> emit(PhpTokenType.RPAREN, 1)
-            '{' -> emit(PhpTokenType.LBRACE, 1)
-            '}' -> emit(PhpTokenType.RBRACE, 1)
-            '[' -> emit(PhpTokenType.LBRACKET, 1)
-            ']' -> emit(PhpTokenType.RBRACKET, 1)
-            ',' -> emit(PhpTokenType.COMMA, 1)
-            ';' -> emit(PhpTokenType.SEMICOLON, 1)
-            ':' -> emit(PhpTokenType.COLON, 1)
-            '?' -> emit(PhpTokenType.QUESTION, 1)
-            '@' -> emit(PhpTokenType.AT, 1)
-            '\\' -> emit(PhpTokenType.NS_SEPARATOR, 1)
-            '+' -> emit(PhpTokenType.PLUS, 1)
-            '-' -> emit(PhpTokenType.MINUS, 1)
-            '*' -> emit(PhpTokenType.STAR, 1)
-            '/' -> emit(PhpTokenType.SLASH, 1)
-            '%' -> emit(PhpTokenType.PERCENT, 1)
-            '.' -> emit(PhpTokenType.DOT, 1)
-            '&' -> emit(PhpTokenType.AMP, 1)
-            '|' -> emit(PhpTokenType.PIPE, 1)
-            '^' -> emit(PhpTokenType.CARET, 1)
-            '~' -> emit(PhpTokenType.TILDE, 1)
-            '!' -> emit(PhpTokenType.BANG, 1)
-            '=' -> emit(PhpTokenType.ASSIGN, 1)
-            '<' -> emit(PhpTokenType.LT, 1)
-            '>' -> emit(PhpTokenType.GT, 1)
+            '(' -> emitOp(PhpTokenType.LPAREN, "(", 1, startLine, startCol, startOffset)
+            ')' -> emitOp(PhpTokenType.RPAREN, ")", 1, startLine, startCol, startOffset)
+            '{' -> emitOp(PhpTokenType.LBRACE, "{", 1, startLine, startCol, startOffset)
+            '}' -> emitOp(PhpTokenType.RBRACE, "}", 1, startLine, startCol, startOffset)
+            '[' -> emitOp(PhpTokenType.LBRACKET, "[", 1, startLine, startCol, startOffset)
+            ']' -> emitOp(PhpTokenType.RBRACKET, "]", 1, startLine, startCol, startOffset)
+            ',' -> emitOp(PhpTokenType.COMMA, ",", 1, startLine, startCol, startOffset)
+            ';' -> emitOp(PhpTokenType.SEMICOLON, ";", 1, startLine, startCol, startOffset)
+            ':' -> emitOp(PhpTokenType.COLON, ":", 1, startLine, startCol, startOffset)
+            '?' -> emitOp(PhpTokenType.QUESTION, "?", 1, startLine, startCol, startOffset)
+            '@' -> emitOp(PhpTokenType.AT, "@", 1, startLine, startCol, startOffset)
+            '\\' -> emitOp(PhpTokenType.NS_SEPARATOR, "\\", 1, startLine, startCol, startOffset)
+            '+' -> emitOp(PhpTokenType.PLUS, "+", 1, startLine, startCol, startOffset)
+            '-' -> emitOp(PhpTokenType.MINUS, "-", 1, startLine, startCol, startOffset)
+            '*' -> emitOp(PhpTokenType.STAR, "*", 1, startLine, startCol, startOffset)
+            '/' -> emitOp(PhpTokenType.SLASH, "/", 1, startLine, startCol, startOffset)
+            '%' -> emitOp(PhpTokenType.PERCENT, "%", 1, startLine, startCol, startOffset)
+            '.' -> emitOp(PhpTokenType.DOT, ".", 1, startLine, startCol, startOffset)
+            '&' -> emitOp(PhpTokenType.AMP, "&", 1, startLine, startCol, startOffset)
+            '|' -> emitOp(PhpTokenType.PIPE, "|", 1, startLine, startCol, startOffset)
+            '^' -> emitOp(PhpTokenType.CARET, "^", 1, startLine, startCol, startOffset)
+            '~' -> emitOp(PhpTokenType.TILDE, "~", 1, startLine, startCol, startOffset)
+            '!' -> emitOp(PhpTokenType.BANG, "!", 1, startLine, startCol, startOffset)
+            '=' -> emitOp(PhpTokenType.ASSIGN, "=", 1, startLine, startCol, startOffset)
+            '<' -> emitOp(PhpTokenType.LT, "<", 1, startLine, startCol, startOffset)
+            '>' -> emitOp(PhpTokenType.GT, ">", 1, startLine, startCol, startOffset)
             else -> throw PhpParseException("Unexpected character '$c0'", makeSpan(startLine, startCol, startOffset))
         }
     }
@@ -1150,6 +1205,27 @@ class PhpLexer(
         return c
     }
 
+    private fun advanceRange(from: Int, to: Int) {
+        var i = from
+        while (i < to) {
+            val c = source[i++]
+            if (c == '\n') {
+                line++
+                column = 1
+            } else if (c == '\r') {
+                if (i < source.length && source[i] == '\n') {
+                    column++
+                } else {
+                    line++
+                    column = 1
+                }
+            } else {
+                column++
+            }
+        }
+        offset = to
+    }
+
     private fun advanceBy(count: Int) {
         repeat(count) {
             if (offset < source.length) advanceChar()
@@ -1170,87 +1246,180 @@ class PhpLexer(
     private fun isIdentPart(c: Char): Boolean = isIdentStart(c) || isDigit(c)
 
     companion object {
-        private val KEYWORDS: Map<String, PhpTokenType> = mapOf(
-            "__file__" to PhpTokenType.MAGIC_FILE,
-            "__dir__" to PhpTokenType.MAGIC_DIR,
-            "__line__" to PhpTokenType.MAGIC_LINE,
-            "__function__" to PhpTokenType.MAGIC_FUNCTION,
-            "__class__" to PhpTokenType.MAGIC_CLASS,
-            "__trait__" to PhpTokenType.MAGIC_TRAIT,
-            "__method__" to PhpTokenType.MAGIC_METHOD,
-            "__namespace__" to PhpTokenType.MAGIC_NAMESPACE,
-            "__property__" to PhpTokenType.MAGIC_PROPERTY,
-            "abstract" to PhpTokenType.KW_ABSTRACT,
-            "and" to PhpTokenType.KW_AND,
-            "array" to PhpTokenType.KW_ARRAY,
-            "as" to PhpTokenType.KW_AS,
-            "break" to PhpTokenType.KW_BREAK,
-            "callable" to PhpTokenType.KW_CALLABLE,
-            "case" to PhpTokenType.KW_CASE,
-            "catch" to PhpTokenType.KW_CATCH,
-            "class" to PhpTokenType.KW_CLASS,
-            "clone" to PhpTokenType.KW_CLONE,
-            "const" to PhpTokenType.KW_CONST,
-            "continue" to PhpTokenType.KW_CONTINUE,
-            "declare" to PhpTokenType.KW_DECLARE,
-            "default" to PhpTokenType.KW_DEFAULT,
-            "do" to PhpTokenType.KW_DO,
-            "echo" to PhpTokenType.KW_ECHO,
-            "else" to PhpTokenType.KW_ELSE,
-            "elseif" to PhpTokenType.KW_ELSEIF,
-            "empty" to PhpTokenType.KW_EMPTY,
-            "enddeclare" to PhpTokenType.KW_ENDDECLARE,
-            "endfor" to PhpTokenType.KW_ENDFOR,
-            "endforeach" to PhpTokenType.KW_ENDFOREACH,
-            "endif" to PhpTokenType.KW_ENDIF,
-            "endswitch" to PhpTokenType.KW_ENDSWITCH,
-            "endwhile" to PhpTokenType.KW_ENDWHILE,
-            "enum" to PhpTokenType.KW_ENUM,
-            "eval" to PhpTokenType.KW_EVAL,
-            "exit" to PhpTokenType.KW_EXIT,
-            "die" to PhpTokenType.KW_EXIT,
-            "extends" to PhpTokenType.KW_EXTENDS,
-            "final" to PhpTokenType.KW_FINAL,
-            "finally" to PhpTokenType.KW_FINALLY,
-            "fn" to PhpTokenType.KW_FN,
-            "for" to PhpTokenType.KW_FOR,
-            "foreach" to PhpTokenType.KW_FOREACH,
-            "function" to PhpTokenType.KW_FUNCTION,
-            "global" to PhpTokenType.KW_GLOBAL,
-            "goto" to PhpTokenType.KW_GOTO,
-            "__halt_compiler" to PhpTokenType.KW_HALT_COMPILER,
-            "if" to PhpTokenType.KW_IF,
-            "implements" to PhpTokenType.KW_IMPLEMENTS,
-            "include" to PhpTokenType.KW_INCLUDE,
-            "include_once" to PhpTokenType.KW_INCLUDE_ONCE,
-            "instanceof" to PhpTokenType.KW_INSTANCEOF,
-            "insteadof" to PhpTokenType.KW_INSTEADOF,
-            "interface" to PhpTokenType.KW_INTERFACE,
-            "isset" to PhpTokenType.KW_ISSET,
-            "list" to PhpTokenType.KW_LIST,
-            "match" to PhpTokenType.KW_MATCH,
-            "namespace" to PhpTokenType.KW_NAMESPACE,
-            "new" to PhpTokenType.KW_NEW,
-            "or" to PhpTokenType.KW_OR,
-            "print" to PhpTokenType.KW_PRINT,
-            "private" to PhpTokenType.KW_PRIVATE,
-            "protected" to PhpTokenType.KW_PROTECTED,
-            "public" to PhpTokenType.KW_PUBLIC,
-            "readonly" to PhpTokenType.KW_READONLY,
-            "require" to PhpTokenType.KW_REQUIRE,
-            "require_once" to PhpTokenType.KW_REQUIRE_ONCE,
-            "return" to PhpTokenType.KW_RETURN,
-            "static" to PhpTokenType.KW_STATIC,
-            "switch" to PhpTokenType.KW_SWITCH,
-            "throw" to PhpTokenType.KW_THROW,
-            "trait" to PhpTokenType.KW_TRAIT,
-            "try" to PhpTokenType.KW_TRY,
-            "unset" to PhpTokenType.KW_UNSET,
-            "use" to PhpTokenType.KW_USE,
-            "var" to PhpTokenType.KW_VAR,
-            "while" to PhpTokenType.KW_WHILE,
-            "xor" to PhpTokenType.KW_XOR,
-            "yield" to PhpTokenType.KW_YIELD
-        )
+        private fun asciiLower(c: Char): Char =
+            if (c in 'A'..'Z') (c.code + 32).toChar() else c
+
+        private fun equalsAsciiIgnoreCase(source: String, start: Int, target: String): Boolean {
+            for (i in 0 until target.length) {
+                if (asciiLower(source[start + i]) != target[i]) return false
+            }
+            return true
+        }
+
+        private fun matchKeyword(source: String, start: Int, end: Int): PhpTokenType {
+            val len = end - start
+            val c0 = asciiLower(source[start])
+            return when (len) {
+                2 -> when (c0) {
+                    'a' -> if (asciiLower(source[start + 1]) == 's') PhpTokenType.KW_AS else PhpTokenType.IDENT
+                    'd' -> if (asciiLower(source[start + 1]) == 'o') PhpTokenType.KW_DO else PhpTokenType.IDENT
+                    'f' -> if (asciiLower(source[start + 1]) == 'n') PhpTokenType.KW_FN else PhpTokenType.IDENT
+                    'i' -> if (asciiLower(source[start + 1]) == 'f') PhpTokenType.KW_IF else PhpTokenType.IDENT
+                    'o' -> if (asciiLower(source[start + 1]) == 'r') PhpTokenType.KW_OR else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                3 -> when (c0) {
+                    'a' -> if (equalsAsciiIgnoreCase(source, start, "and")) PhpTokenType.KW_AND else PhpTokenType.IDENT
+                    'd' -> if (equalsAsciiIgnoreCase(source, start, "die")) PhpTokenType.KW_EXIT else PhpTokenType.IDENT
+                    'f' -> if (equalsAsciiIgnoreCase(source, start, "for")) PhpTokenType.KW_FOR else PhpTokenType.IDENT
+                    'n' -> if (equalsAsciiIgnoreCase(source, start, "new")) PhpTokenType.KW_NEW else PhpTokenType.IDENT
+                    't' -> if (equalsAsciiIgnoreCase(source, start, "try")) PhpTokenType.KW_TRY else PhpTokenType.IDENT
+                    'u' -> if (equalsAsciiIgnoreCase(source, start, "use")) PhpTokenType.KW_USE else PhpTokenType.IDENT
+                    'v' -> if (equalsAsciiIgnoreCase(source, start, "var")) PhpTokenType.KW_VAR else PhpTokenType.IDENT
+                    'x' -> if (equalsAsciiIgnoreCase(source, start, "xor")) PhpTokenType.KW_XOR else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                4 -> when (c0) {
+                    'c' -> if (equalsAsciiIgnoreCase(source, start, "case")) PhpTokenType.KW_CASE else PhpTokenType.IDENT
+                    'e' -> when (asciiLower(source[start + 1])) {
+                        'c' -> if (equalsAsciiIgnoreCase(source, start, "echo")) PhpTokenType.KW_ECHO else PhpTokenType.IDENT
+                        'l' -> if (equalsAsciiIgnoreCase(source, start, "else")) PhpTokenType.KW_ELSE else PhpTokenType.IDENT
+                        'n' -> if (equalsAsciiIgnoreCase(source, start, "enum")) PhpTokenType.KW_ENUM else PhpTokenType.IDENT
+                        'v' -> if (equalsAsciiIgnoreCase(source, start, "eval")) PhpTokenType.KW_EVAL else PhpTokenType.IDENT
+                        'x' -> if (equalsAsciiIgnoreCase(source, start, "exit")) PhpTokenType.KW_EXIT else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'g' -> if (equalsAsciiIgnoreCase(source, start, "goto")) PhpTokenType.KW_GOTO else PhpTokenType.IDENT
+                    'l' -> if (equalsAsciiIgnoreCase(source, start, "list")) PhpTokenType.KW_LIST else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                5 -> when (c0) {
+                    'a' -> if (equalsAsciiIgnoreCase(source, start, "array")) PhpTokenType.KW_ARRAY else PhpTokenType.IDENT
+                    'b' -> if (equalsAsciiIgnoreCase(source, start, "break")) PhpTokenType.KW_BREAK else PhpTokenType.IDENT
+                    'c' -> when (asciiLower(source[start + 1])) {
+                        'a' -> if (equalsAsciiIgnoreCase(source, start, "catch")) PhpTokenType.KW_CATCH else PhpTokenType.IDENT
+                        'l' -> when (asciiLower(source[start + 2])) {
+                            'a' -> if (equalsAsciiIgnoreCase(source, start, "class")) PhpTokenType.KW_CLASS else PhpTokenType.IDENT
+                            'o' -> if (equalsAsciiIgnoreCase(source, start, "clone")) PhpTokenType.KW_CLONE else PhpTokenType.IDENT
+                            else -> PhpTokenType.IDENT
+                        }
+                        'o' -> if (equalsAsciiIgnoreCase(source, start, "const")) PhpTokenType.KW_CONST else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'e' -> when (asciiLower(source[start + 1])) {
+                        'm' -> if (equalsAsciiIgnoreCase(source, start, "empty")) PhpTokenType.KW_EMPTY else PhpTokenType.IDENT
+                        'n' -> if (equalsAsciiIgnoreCase(source, start, "endif")) PhpTokenType.KW_ENDIF else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'f' -> if (equalsAsciiIgnoreCase(source, start, "final")) PhpTokenType.KW_FINAL else PhpTokenType.IDENT
+                    'i' -> if (equalsAsciiIgnoreCase(source, start, "isset")) PhpTokenType.KW_ISSET else PhpTokenType.IDENT
+                    'm' -> if (equalsAsciiIgnoreCase(source, start, "match")) PhpTokenType.KW_MATCH else PhpTokenType.IDENT
+                    'p' -> if (equalsAsciiIgnoreCase(source, start, "print")) PhpTokenType.KW_PRINT else PhpTokenType.IDENT
+                    't' -> when (asciiLower(source[start + 1])) {
+                        'h' -> if (equalsAsciiIgnoreCase(source, start, "throw")) PhpTokenType.KW_THROW else PhpTokenType.IDENT
+                        'r' -> if (equalsAsciiIgnoreCase(source, start, "trait")) PhpTokenType.KW_TRAIT else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'u' -> if (equalsAsciiIgnoreCase(source, start, "unset")) PhpTokenType.KW_UNSET else PhpTokenType.IDENT
+                    'w' -> if (equalsAsciiIgnoreCase(source, start, "while")) PhpTokenType.KW_WHILE else PhpTokenType.IDENT
+                    'y' -> if (equalsAsciiIgnoreCase(source, start, "yield")) PhpTokenType.KW_YIELD else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                6 -> when (c0) {
+                    'e' -> when (asciiLower(source[start + 1])) {
+                        'l' -> if (equalsAsciiIgnoreCase(source, start, "elseif")) PhpTokenType.KW_ELSEIF else PhpTokenType.IDENT
+                        'n' -> if (equalsAsciiIgnoreCase(source, start, "endfor")) PhpTokenType.KW_ENDFOR else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'g' -> if (equalsAsciiIgnoreCase(source, start, "global")) PhpTokenType.KW_GLOBAL else PhpTokenType.IDENT
+                    'p' -> if (equalsAsciiIgnoreCase(source, start, "public")) PhpTokenType.KW_PUBLIC else PhpTokenType.IDENT
+                    'r' -> if (equalsAsciiIgnoreCase(source, start, "return")) PhpTokenType.KW_RETURN else PhpTokenType.IDENT
+                    's' -> when (asciiLower(source[start + 1])) {
+                        't' -> if (equalsAsciiIgnoreCase(source, start, "static")) PhpTokenType.KW_STATIC else PhpTokenType.IDENT
+                        'w' -> if (equalsAsciiIgnoreCase(source, start, "switch")) PhpTokenType.KW_SWITCH else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    else -> PhpTokenType.IDENT
+                }
+                7 -> when (c0) {
+                    '_' -> if (equalsAsciiIgnoreCase(source, start, "__dir__")) PhpTokenType.MAGIC_DIR else PhpTokenType.IDENT
+                    'd' -> when (asciiLower(source[start + 2])) {
+                        'c' -> if (equalsAsciiIgnoreCase(source, start, "declare")) PhpTokenType.KW_DECLARE else PhpTokenType.IDENT
+                        'f' -> if (equalsAsciiIgnoreCase(source, start, "default")) PhpTokenType.KW_DEFAULT else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'e' -> if (equalsAsciiIgnoreCase(source, start, "extends")) PhpTokenType.KW_EXTENDS else PhpTokenType.IDENT
+                    'f' -> when (asciiLower(source[start + 1])) {
+                        'i' -> if (equalsAsciiIgnoreCase(source, start, "finally")) PhpTokenType.KW_FINALLY else PhpTokenType.IDENT
+                        'o' -> if (equalsAsciiIgnoreCase(source, start, "foreach")) PhpTokenType.KW_FOREACH else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'i' -> if (equalsAsciiIgnoreCase(source, start, "include")) PhpTokenType.KW_INCLUDE else PhpTokenType.IDENT
+                    'p' -> if (equalsAsciiIgnoreCase(source, start, "private")) PhpTokenType.KW_PRIVATE else PhpTokenType.IDENT
+                    'r' -> if (equalsAsciiIgnoreCase(source, start, "require")) PhpTokenType.KW_REQUIRE else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                8 -> when (c0) {
+                    '_' -> when (asciiLower(source[start + 2])) {
+                        'f' -> if (equalsAsciiIgnoreCase(source, start, "__file__")) PhpTokenType.MAGIC_FILE else PhpTokenType.IDENT
+                        'l' -> if (equalsAsciiIgnoreCase(source, start, "__line__")) PhpTokenType.MAGIC_LINE else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'a' -> if (equalsAsciiIgnoreCase(source, start, "abstract")) PhpTokenType.KW_ABSTRACT else PhpTokenType.IDENT
+                    'c' -> when (asciiLower(source[start + 1])) {
+                        'a' -> if (equalsAsciiIgnoreCase(source, start, "callable")) PhpTokenType.KW_CALLABLE else PhpTokenType.IDENT
+                        'o' -> if (equalsAsciiIgnoreCase(source, start, "continue")) PhpTokenType.KW_CONTINUE else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'e' -> if (equalsAsciiIgnoreCase(source, start, "endwhile")) PhpTokenType.KW_ENDWHILE else PhpTokenType.IDENT
+                    'f' -> if (equalsAsciiIgnoreCase(source, start, "function")) PhpTokenType.KW_FUNCTION else PhpTokenType.IDENT
+                    'r' -> if (equalsAsciiIgnoreCase(source, start, "readonly")) PhpTokenType.KW_READONLY else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                9 -> when (c0) {
+                    '_' -> when (asciiLower(source[start + 2])) {
+                        'c' -> if (equalsAsciiIgnoreCase(source, start, "__class__")) PhpTokenType.MAGIC_CLASS else PhpTokenType.IDENT
+                        't' -> if (equalsAsciiIgnoreCase(source, start, "__trait__")) PhpTokenType.MAGIC_TRAIT else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'e' -> if (equalsAsciiIgnoreCase(source, start, "endswitch")) PhpTokenType.KW_ENDSWITCH else PhpTokenType.IDENT
+                    'i' -> when (asciiLower(source[start + 2])) {
+                        's' -> if (equalsAsciiIgnoreCase(source, start, "insteadof")) PhpTokenType.KW_INSTEADOF else PhpTokenType.IDENT
+                        't' -> if (equalsAsciiIgnoreCase(source, start, "interface")) PhpTokenType.KW_INTERFACE else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'n' -> if (equalsAsciiIgnoreCase(source, start, "namespace")) PhpTokenType.KW_NAMESPACE else PhpTokenType.IDENT
+                    'p' -> if (equalsAsciiIgnoreCase(source, start, "protected")) PhpTokenType.KW_PROTECTED else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                10 -> when (c0) {
+                    '_' -> if (equalsAsciiIgnoreCase(source, start, "__method__")) PhpTokenType.MAGIC_METHOD else PhpTokenType.IDENT
+                    'e' -> when (asciiLower(source[start + 3])) {
+                        'd' -> if (equalsAsciiIgnoreCase(source, start, "enddeclare")) PhpTokenType.KW_ENDDECLARE else PhpTokenType.IDENT
+                        'f' -> if (equalsAsciiIgnoreCase(source, start, "endforeach")) PhpTokenType.KW_ENDFOREACH else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'i' -> when (asciiLower(source[start + 1])) {
+                        'm' -> if (equalsAsciiIgnoreCase(source, start, "implements")) PhpTokenType.KW_IMPLEMENTS else PhpTokenType.IDENT
+                        'n' -> if (equalsAsciiIgnoreCase(source, start, "instanceof")) PhpTokenType.KW_INSTANCEOF else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    else -> PhpTokenType.IDENT
+                }
+                12 -> when (c0) {
+                    '_' -> when (asciiLower(source[start + 2])) {
+                        'f' -> if (equalsAsciiIgnoreCase(source, start, "__function__")) PhpTokenType.MAGIC_FUNCTION else PhpTokenType.IDENT
+                        'p' -> if (equalsAsciiIgnoreCase(source, start, "__property__")) PhpTokenType.MAGIC_PROPERTY else PhpTokenType.IDENT
+                        else -> PhpTokenType.IDENT
+                    }
+                    'i' -> if (equalsAsciiIgnoreCase(source, start, "include_once")) PhpTokenType.KW_INCLUDE_ONCE else PhpTokenType.IDENT
+                    'r' -> if (equalsAsciiIgnoreCase(source, start, "require_once")) PhpTokenType.KW_REQUIRE_ONCE else PhpTokenType.IDENT
+                    else -> PhpTokenType.IDENT
+                }
+                13 -> if (c0 == '_' && equalsAsciiIgnoreCase(source, start, "__namespace__")) PhpTokenType.MAGIC_NAMESPACE else PhpTokenType.IDENT
+                15 -> if (c0 == '_' && equalsAsciiIgnoreCase(source, start, "__halt_compiler")) PhpTokenType.KW_HALT_COMPILER else PhpTokenType.IDENT
+                else -> PhpTokenType.IDENT
+            }
+        }
     }
 }

@@ -5,6 +5,8 @@ import com.nexustools.knode.model.KNodeFsStats
 import com.nexustools.knode.modules.fs.KNodeFs
 import com.nexustools.knode.modules.path.KNodePath
 import com.nexustools.kphp.runtime.PhpContext
+import com.nexustools.kphp.runtime.PhpExitSignal
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Backing state for SPL filesystem classes (`SplFileInfo`, `SplFileObject`,
@@ -57,13 +59,15 @@ class SplFileInfoState(
 
     fun stat(ctx: PhpContext): KNodeFsStats? = try {
         KNodeFs.statSync(resolvedPath(ctx))
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
         null
     }
 
     fun lstat(ctx: PhpContext): KNodeFsStats? = try {
         KNodeFs.lstatSync(resolvedPath(ctx))
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
         null
     }
 
@@ -91,7 +95,8 @@ class SplFileInfoState(
 
     fun getRealPath(ctx: PhpContext): String? = try {
         KNodeFs.realpathSync(resolvedPath(ctx))
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
         null
     }
 
@@ -100,7 +105,8 @@ class SplFileInfoState(
         val raw = try {
             KNodeFs.readdirSync(resolved)
         } catch (t: Throwable) {
-            throw IllegalStateException("Failed to open directory '$pathname': ${t.message}")
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+            throw IllegalStateException("Failed to open directory '$pathname': ${t.message}", t)
         }
         val includeDots = kind == Kind.DIRECTORY_ITERATOR && (flags and SKIP_DOTS) == 0
         val skipDots = kind == Kind.FILESYSTEM_ITERATOR || kind == Kind.RECURSIVE_DIRECTORY_ITERATOR || (flags and SKIP_DOTS) != 0
@@ -117,15 +123,15 @@ class SplFileInfoState(
 
     fun currentEntryPath(): String {
         val name = currentEntryName() ?: return ""
-        val base = pathname.trimEnd('/')
+        val base = pathname.trimEnd('/', '\\')
         val joined = if (base.isEmpty() || base == ".") name else "$base/$name"
         return if ((flags and UNIX_PATHS) != 0) joined.replace('\\', '/') else joined
     }
 
     fun getSubPath(): String {
         if (rootBasePath.isEmpty()) return ""
-        val base = rootBasePath.trimEnd('/')
-        val cur = pathname.trimEnd('/')
+        val base = rootBasePath.replace('\\', '/').trimEnd('/')
+        val cur = pathname.replace('\\', '/').trimEnd('/')
         if (cur == base) return ""
         return cur.removePrefix("$base/").trimStart('/')
     }

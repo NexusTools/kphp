@@ -53,18 +53,43 @@ class SplExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -76,13 +101,16 @@ class SplExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -881,6 +909,35 @@ class SplExtension : PhpExtension(), KphpExtensionProvider {
         )
         registerClass(filterIteratorMeta)
 
+        fun initRegexState(
+            ctx: PhpContext,
+            self: PhpValue.PhpObject?,
+            args: List<PhpReference>,
+            allowRecursiveChildren: Boolean
+        ): PhpValue {
+            val inner = args.getOrNull(0)?.get() as? PhpValue.PhpObject
+                ?: throw IllegalArgumentException(
+                    if (allowRecursiveChildren) "RecursiveRegexIterator::__construct(): Argument #1 must implement RecursiveIterator"
+                    else "RegexIterator::__construct(): Argument #1 must implement Iterator"
+                )
+            val pattern = (args.getOrNull(1)?.get() ?: PhpValue.PhpNull).toPhpString(ctx)
+            val mode = args.getOrNull(2)?.get()?.toPhpInt()?.toInt() ?: SplOuterIteratorState.REGEX_MATCH
+            val flags = args.getOrNull(3)?.get()?.toPhpInt()?.toInt() ?: 0
+            val pregFlags = args.getOrNull(4)?.get()?.toPhpInt()?.toInt() ?: 0
+            if (self != null) {
+                self.nativeData = SplOuterIteratorState(
+                    kind = SplOuterIteratorState.Kind.REGEX_ITERATOR,
+                    innerIterator = inner,
+                    regexPattern = pattern,
+                    regexMode = mode,
+                    regexFlags = flags,
+                    pregFlags = pregFlags,
+                    allowRecursiveChildren = allowRecursiveChildren
+                )
+            }
+            return PhpValue.PhpNull
+        }
+
         val regexMeta = PhpClassMeta(
             name = "RegexIterator",
             parentClass = filterIteratorMeta,
@@ -895,23 +952,7 @@ class SplExtension : PhpExtension(), KphpExtensionProvider {
             ),
             ownMethods = linkedMapOf(
                 "__construct" to PhpMethodMeta("__construct", PhpVisibility.PUBLIC) { ctx, self, args ->
-                    val inner = args.getOrNull(0)?.get() as? PhpValue.PhpObject
-                        ?: throw IllegalArgumentException("RegexIterator::__construct(): Argument #1 must implement Iterator")
-                    val pattern = (args.getOrNull(1)?.get() ?: PhpValue.PhpNull).toPhpString(ctx)
-                    val mode = args.getOrNull(2)?.get()?.toPhpInt()?.toInt() ?: SplOuterIteratorState.REGEX_MATCH
-                    val flags = args.getOrNull(3)?.get()?.toPhpInt()?.toInt() ?: 0
-                    val pregFlags = args.getOrNull(4)?.get()?.toPhpInt()?.toInt() ?: 0
-                    if (self != null) {
-                        self.nativeData = SplOuterIteratorState(
-                            kind = SplOuterIteratorState.Kind.REGEX_ITERATOR,
-                            innerIterator = inner,
-                            regexPattern = pattern,
-                            regexMode = mode,
-                            regexFlags = flags,
-                            pregFlags = pregFlags
-                        )
-                    }
-                    PhpValue.PhpNull
+                    initRegexState(ctx, self, args, allowRecursiveChildren = false)
                 },
                 "getregex" to PhpMethodMeta("getRegex", PhpVisibility.PUBLIC) { _, self, _ ->
                     PhpValue.PhpString.fromString(outerState(self).regexPattern)
@@ -935,6 +976,9 @@ class SplExtension : PhpExtension(), KphpExtensionProvider {
                 parentClass = regexMeta,
                 interfaces = listOf(recursiveIterator),
                 ownMethods = linkedMapOf(
+                    "__construct" to PhpMethodMeta("__construct", PhpVisibility.PUBLIC) { ctx, self, args ->
+                        initRegexState(ctx, self, args, allowRecursiveChildren = true)
+                    },
                     "haschildren" to PhpMethodMeta("hasChildren", PhpVisibility.PUBLIC) { ctx, self, _ ->
                         ctx.callMethod(outerState(self).innerIterator, "haschildren")
                     },

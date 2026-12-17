@@ -10,10 +10,12 @@ import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpValue
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 
 /**
@@ -52,18 +54,43 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -75,16 +102,16 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
                     is PhpValue.PhpString -> {
                         val b = res.asBytes()
-                        if (b.any { it == 0.toByte() }) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
                     }
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -606,7 +633,8 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
                     GdBmpCodec.isBmp(bytes) -> GdBmpCodec.decode(bytes)
                     else -> null
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 null
             }
             if (decoded != null) wrapBuffer(ctx, decoded) else PhpValue.PhpBool.FALSE
@@ -616,7 +644,8 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
             val rawPath = args.getOrNull(0)?.get()?.toPhpString(ctx) ?: return@PhpFunction PhpValue.PhpBool.FALSE
             val bytes = try {
                 KNodeFs.readFileSync(ctx.resolveFilePath(rawPath)).toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
             probeImageSizeArray(bytes, args.getOrNull(1))
@@ -646,6 +675,7 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
                 KNodeFs.writeFileSync(target, KNodeBuffer.wrap(bytes), 0b110100100)
                 PhpValue.PhpBool.TRUE
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 ctx.triggerError("GD image write failed: ${t.message}", PhpError.E_WARNING)
                 PhpValue.PhpBool.FALSE
             }
@@ -659,6 +689,7 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
             val bytes = KNodeFs.readFileSync(ctx.resolveFilePath(rawPath)).toByteArray()
             decoder(bytes)
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             ctx.triggerError("Failed to open image '$rawPath': ${t.message}", PhpError.E_WARNING)
             null
         }
@@ -675,7 +706,15 @@ class GdExtension : PhpExtension(), KphpExtensionProvider {
         if (detected == null) return PhpValue.PhpBool.FALSE
         val (w, h, typeInfo) = detected
         val (imgType, mime) = typeInfo
-        infoRef?.set(PhpValue.PhpArray())
+        infoRef?.let { ref ->
+            val infoArr = PhpValue.PhpArray()
+            if (imgType == IMAGETYPE_JPEG) {
+                for ((markerKey, payload) in GdJpegCodec.probeAppMarkers(bytes)) {
+                    infoArr[markerKey] = PhpValue.PhpString.fromBytes(payload)
+                }
+            }
+            ref.set(infoArr)
+        }
         return PhpValue.PhpArray().apply {
             set(0L, PhpValue.PhpInt(w.toLong()))
             set(1L, PhpValue.PhpInt(h.toLong()))

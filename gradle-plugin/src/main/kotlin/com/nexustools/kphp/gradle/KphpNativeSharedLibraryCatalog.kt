@@ -173,11 +173,13 @@ open class KphpNativeSharedLibraryCatalog(
                 return "$KPHP_EXT_PREFIX$name"
             }
         }
-        if (lowerUnique.startsWith("kphp.extensions:") || lowerShort.startsWith("kphp-ext-")) {
-            val name = if (lowerUnique.contains(':')) lowerUnique.substringAfter(':') else lowerShort.removePrefix("kphp-ext-")
-            if (name.isNotEmpty() && (enabledExtensionNames.isEmpty() || name in enabledExtensionNames)) {
-                return "$KPHP_EXT_PREFIX$name"
-            }
+        val aliasName = when {
+            lowerUnique.startsWith("kphp.extensions:") -> lowerUnique.substringAfter(':').trim()
+            lowerShort.startsWith("kphp-ext-") -> lowerShort.removePrefix("kphp-ext-").trim()
+            else -> null
+        }
+        if (!aliasName.isNullOrEmpty() && (enabledExtensionNames.isEmpty() || aliasName in enabledExtensionNames)) {
+            return "$KPHP_EXT_PREFIX$aliasName"
         }
         return null
     }

@@ -28,6 +28,9 @@ class Xml10Parser {
         const val LIBXML_NOBLANKS = 256
         const val LIBXML_NOCDATA = 16384
 
+        private val XML_VERSION_REGEX = Regex("""version\s*=\s*(['"])(.*?)\1""")
+        private val XML_ENCODING_REGEX = Regex("""encoding\s*=\s*(['"])(.*?)\1""")
+
         fun decodeEntities(raw: String): String {
             if ('&' !in raw) return raw
             val sb = StringBuilder(raw.length)
@@ -172,8 +175,8 @@ class Xml10Parser {
                         val target = if (spaceIdx >= 0) content.substring(0, spaceIdx) else content
                         val data = if (spaceIdx >= 0) content.substring(spaceIdx + 1).trim() else ""
                         if (target.equals("xml", ignoreCase = true)) {
-                            val ver = Regex("""version\s*=\s*(['"])(.*?)\1""").find(data)?.groupValues?.get(2)
-                            val enc = Regex("""encoding\s*=\s*(['"])(.*?)\1""").find(data)?.groupValues?.get(2)
+                            val ver = XML_VERSION_REGEX.find(data)?.groupValues?.get(2)
+                            val enc = XML_ENCODING_REGEX.find(data)?.groupValues?.get(2)
                             if (ver != null) doc.xmlVersion = ver
                             if (enc != null) doc.xmlEncoding = enc
                         } else {

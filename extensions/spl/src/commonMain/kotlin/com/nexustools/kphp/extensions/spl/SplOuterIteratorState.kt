@@ -1,9 +1,12 @@
 package com.nexustools.kphp.extensions.spl
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.runtime.PhpContext
+import com.nexustools.kphp.runtime.PhpExitSignal
+import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpReference
 import com.nexustools.kphp.runtime.PhpValue
-import com.nexustools.kphp.runtime.PhpLiteralCell
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Backing state for outer/meta SPL iterators (`RecursiveIteratorIterator`, `FilterIterator`,
@@ -18,7 +21,8 @@ class SplOuterIteratorState(
     val regexMode: Int = REGEX_MATCH,
     val regexFlags: Int = 0,
     var pregFlags: Int = 0,
-    var replacement: String = ""
+    var replacement: String = "",
+    val allowRecursiveChildren: Boolean = false
 ) {
     enum class Kind {
         RECURSIVE_ITERATOR_ITERATOR,
@@ -37,10 +41,68 @@ class SplOuterIteratorState(
         const val REGEX_ALL_MATCHES = 2
         const val REGEX_SPLIT = 3
         const val REGEX_REPLACE = 4
-
         const val USE_KEY = 1
         const val INVERT_MATCH = 2
+
+        private const val REGEX_CACHE_MAX_ENTRIES = 256
+        private val regexCacheLock = KNodePlatformLock()
+        private val regexCache = LinkedHashMap<String, Regex>(64)
+
+        private fun getOrCompilePhpRegex(pattern: String): Regex {
+            regexCacheLock.withLock {
+                regexCache.remove(pattern)?.let { hit ->
+                    regexCache[pattern] = hit
+                    return hit
+                }
+            }
+            val compiled = compilePhpRegexUncached(pattern)
+            regexCacheLock.withLock {
+                regexCache.remove(pattern)
+                regexCache[pattern] = compiled
+                while (regexCache.size > REGEX_CACHE_MAX_ENTRIES) {
+                    val eldest = regexCache.keys.firstOrNull() ?: break
+                    regexCache.remove(eldest)
+                }
+            }
+            return compiled
+        }
+
+        private fun compilePhpRegexUncached(pattern: String): Regex {
+            if (pattern.length < 2) return Regex(pattern)
+            val delim = pattern[0]
+            val endDelim = when (delim) {
+                '(' -> ')'
+                '[' -> ']'
+                '{' -> '}'
+                '<' -> '>'
+                else -> delim
+            }
+            var lastIdx = -1
+            var i = 1
+            while (i < pattern.length) {
+                val ch = pattern[i]
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == endDelim) {
+                    lastIdx = i
+                }
+                i++
+            }
+            if (lastIdx <= 0) return Regex(pattern)
+            val body = pattern.substring(1, lastIdx)
+            val mods = pattern.substring(lastIdx + 1)
+            val options = mutableSetOf<RegexOption>()
+            if ('i' in mods) options.add(RegexOption.IGNORE_CASE)
+            if ('m' in mods) options.add(RegexOption.MULTILINE)
+            if ('s' in mods) options.add(RegexOption.DOT_MATCHES_ALL)
+            return Regex(body, options)
+        }
     }
+
+    private var cachedCompiledRegexPattern: String? = null
+    private var cachedCompiledRegex: Regex? = null
 
     data class Frame(
         val iterator: PhpValue.PhpObject,
@@ -125,12 +187,13 @@ class SplOuterIteratorState(
                 continue
             }
 
-            if (!first && mode != CHILD_FIRST) {
-                if (!top.visitedChildren && canDescend(ctx, it)) {
+            if (!first) {
+                if (mode != CHILD_FIRST && !top.visitedChildren && canDescend(ctx, it)) {
                     top.visitedChildren = true
                     val child = try {
                         ctx.callMethod(it, "getchildren") as? PhpValue.PhpObject
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         if ((flags and CATCH_GET_CHILD) != 0) null else throw t
                     }
                     if (child != null) {
@@ -156,18 +219,12 @@ class SplOuterIteratorState(
                     isValidState = true
                     return
                 }
-                if (mode == CHILD_FIRST && top.yieldedSelf) {
-                    ctx.callMethod(it, "next")
-                    top.yieldedSelf = false
-                    top.visitedChildren = false
-                    first = true
-                    continue
-                }
                 if (!top.visitedChildren) {
                     top.visitedChildren = true
                     val child = try {
                         ctx.callMethod(it, "getchildren") as? PhpValue.PhpObject
                     } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                         if ((flags and CATCH_GET_CHILD) != 0) null else throw t
                     }
                     if (child != null) {
@@ -202,14 +259,18 @@ class SplOuterIteratorState(
         currentKey = PhpValue.PhpNull
     }
 
+    private fun hasInnerChildren(ctx: PhpContext, it: PhpValue.PhpObject): Boolean =
+        try {
+            ctx.callMethod(it, "haschildren").isTruthy()
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+            false
+        }
+
     private fun canDescend(ctx: PhpContext, it: PhpValue.PhpObject): Boolean {
         val currentDepth = stack.size - 1
         if (maxDepth >= 0 && currentDepth >= maxDepth) return false
-        return try {
-            ctx.callMethod(it, "haschildren").isTruthy()
-        } catch (_: Throwable) {
-            false
-        }
+        return hasInnerChildren(ctx, it)
     }
 
     private fun advanceFilter(ctx: PhpContext, self: PhpValue.PhpObject) {
@@ -235,6 +296,12 @@ class SplOuterIteratorState(
         while (ctx.callMethod(innerIterator, "valid").isTruthy()) {
             val cur = ctx.callMethod(innerIterator, "current")
             val key = ctx.callMethod(innerIterator, "key")
+            if (allowRecursiveChildren && hasInnerChildren(ctx, innerIterator)) {
+                currentKey = key
+                currentVal = cur
+                isValidState = true
+                return
+            }
             val subjectVal = if (useKey) key else cur
             val subject = subjectVal.toPhpString(ctx)
             val matched = compiled.containsMatchIn(subject)
@@ -289,35 +356,12 @@ class SplOuterIteratorState(
     }
 
     private fun compilePhpRegex(pattern: String): Regex {
-        if (pattern.length < 2) return Regex(pattern)
-        val delim = pattern[0]
-        val endDelim = when (delim) {
-            '(' -> ')'
-            '[' -> ']'
-            '{' -> '}'
-            '<' -> '>'
-            else -> delim
+        if (cachedCompiledRegexPattern == pattern) {
+            cachedCompiledRegex?.let { return it }
         }
-        var lastIdx = -1
-        var i = 1
-        while (i < pattern.length) {
-            val ch = pattern[i]
-            if (ch == '\\') {
-                i += 2
-                continue
-            }
-            if (ch == endDelim) {
-                lastIdx = i
-            }
-            i++
+        return getOrCompilePhpRegex(pattern).also {
+            cachedCompiledRegexPattern = pattern
+            cachedCompiledRegex = it
         }
-        if (lastIdx <= 0) return Regex(pattern)
-        val body = pattern.substring(1, lastIdx)
-        val mods = pattern.substring(lastIdx + 1)
-        val options = mutableSetOf<RegexOption>()
-        if ('i' in mods) options.add(RegexOption.IGNORE_CASE)
-        if ('m' in mods) options.add(RegexOption.MULTILINE)
-        if ('s' in mods) options.add(RegexOption.DOT_MATCHES_ALL)
-        return Regex(body, options)
     }
 }

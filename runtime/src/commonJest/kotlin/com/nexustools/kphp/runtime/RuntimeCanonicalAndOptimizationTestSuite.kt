@@ -347,7 +347,7 @@ val runtimeCanonicalAndOptimizationTestSuite: JestSuiteNode = jestSuite("Runtime
         it("implements DynamoForeignValue views, hooked property IC bypass, and allocation-free arithmetic") {
             expect(DynamoValueCodec.toLong(PhpValue.PhpInt.of(42))).toBe(42L)
             expect(DynamoValueCodec.toDouble(PhpValue.PhpFloat(3.5))).toBe(3.5)
-            expect(DynamoValueCodec.toBool(PhpValue.PhpBool.TRUE)).toBe(true)
+            expect(DynamoValueCodec.toBoolean(PhpValue.PhpBool.TRUE)).toBe(true)
             expect(DynamoValueCodec.asStringOrNull(PhpValue.PhpString.fromString("hi"))).toBe("hi")
             expect(PhpValue.PhpNull.unwrapPrimitiveOrNull()).toBe(null)
             expect(DynamoValueAdapter.toHostValue(PhpValue.PhpNull)).toBe(PhpValue.PhpNull)
@@ -355,11 +355,14 @@ val runtimeCanonicalAndOptimizationTestSuite: JestSuiteNode = jestSuite("Runtime
             val mapHost = DynamoValueAdapter.toHostValue(PhpValue.PhpArray.assocOf("k" to PhpValue.PhpString.fromString("v"))) as Map<*, *>
             expect(mapHost["k"]).toBe("v")
 
-            val closure = PhpValue.PhpClosure { _, args ->
-                PhpValue.PhpInt.of((args.firstOrNull()?.get()?.toPhpInt() ?: 0L) * 3L)
+            PhpEngine().use { closureEngine ->
+                val closureCtx = closureEngine.createContext()
+                val closure = PhpValue.PhpClosure(context = closureCtx) { _, args ->
+                    PhpValue.PhpInt.of((args.firstOrNull()?.get()?.toPhpInt() ?: 0L) * 3L)
+                }
+                val callable: DynamoCallable = DynamoValueAdapter.toCallableOrNull(closure)!!
+                expect((callable.call(null, 7L) as PhpValue.PhpInt).value).toBe(21L)
             }
-            val callable: DynamoCallable = DynamoValueAdapter.toCallableOrNull(closure)!!
-            expect((callable.call(null, 7L) as PhpValue.PhpInt).value).toBe(21L)
 
             val cls = PhpClassMeta(
                 name = "Account",

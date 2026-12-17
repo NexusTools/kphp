@@ -26,6 +26,8 @@ class CurlHandleState {
     var cookieHeader: String? = null
     var userPwd: String? = null
     var encoding: String? = null
+    var sslVerifyPeer: Boolean = true
+    var sslVerifyHost: Int = 2
     var headerFunction: PhpValue? = null
     var writeFunction: PhpValue? = null
     var closed: Boolean = false
@@ -61,6 +63,8 @@ class CurlHandleState {
         cookieHeader = null
         userPwd = null
         encoding = null
+        sslVerifyPeer = true
+        sslVerifyHost = 2
         headerFunction = null
         writeFunction = null
         lastStatusCode = 0
@@ -98,6 +102,8 @@ class CurlHandleState {
         cookieHeader = other.cookieHeader
         userPwd = other.userPwd
         encoding = other.encoding
+        sslVerifyPeer = other.sslVerifyPeer
+        sslVerifyHost = other.sslVerifyHost
         headerFunction = other.headerFunction
         writeFunction = other.writeFunction
     }

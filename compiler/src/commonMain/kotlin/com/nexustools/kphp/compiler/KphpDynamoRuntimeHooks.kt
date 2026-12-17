@@ -35,6 +35,8 @@ import com.nexustools.kphp.runtime.PhpTypeError
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVariableCell
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.reflect.KClass
 
 /**
  * Full [DynamoRuntimeHooks] implementation bridging Dynamo IR execution (Interpreter, JVM Bytecode,
@@ -47,7 +49,32 @@ class KphpDynamoRuntimeHooks(
     var strictTypes: Boolean = false,
     val optimizationBundle: KphpOptimizationBundle? = null
 ) : DynamoRuntimeHooks {
+    private var compiledModuleGeneration: Long = 0L
+
     var compiledModule: DynamoCompiledModule? = null
+        set(value) {
+            if (field !== value) {
+                field = value
+                compiledModuleGeneration++
+                compiledFnCache.clear()
+                compiledObjectClassCache.clear()
+                compiledClassSimpleNames = emptySet()
+                compiledClassQualifiedNames = emptySet()
+                if (value != null) {
+                    val classes = value.declaration.classes
+                    if (classes.isNotEmpty()) {
+                        val simple = HashSet<String>(classes.size * 2)
+                        val qualified = HashSet<String>(classes.size * 2)
+                        for (c in classes) {
+                            simple.add(c.name)
+                            qualified.add(c.qualifiedName)
+                        }
+                        compiledClassSimpleNames = simple
+                        compiledClassQualifiedNames = qualified
+                    }
+                }
+            }
+        }
 
     private class IdentityRef(val target: Any) {
         override fun hashCode(): Int = target.hashCode()
@@ -61,6 +88,9 @@ class KphpDynamoRuntimeHooks(
     private val formatTemplateCache = HashMap<DynamoFormatTemplateDescriptor, KphpCompiledTemplateObject>()
     private val frameMetaCache = HashMap<String, PhpFrameMetadata>()
     private val compiledFnCache = HashMap<String, DynamoCompiledFunction>()
+    private val compiledObjectClassCache = HashMap<KClass<*>, Boolean>()
+    private var compiledClassSimpleNames: Set<String> = emptySet()
+    private var compiledClassQualifiedNames: Set<String> = emptySet()
     private val dynamicHostProps = HashMap<IdentityRef, LinkedHashMap<String, PhpValue>>()
     private val compiledObjectWrappers = HashMap<IdentityRef, PhpValue.PhpObject>()
     private val syncingObjects = HashSet<IdentityRef>()
@@ -136,6 +166,9 @@ class KphpDynamoRuntimeHooks(
         for (p in parts) {
             when (p) {
                 null, PhpValue.PhpNull -> Unit
+                is Boolean -> if (p) sb.append('1')
+                is Double -> sb.append(PhpValue.PhpFloat(p).toPhpString(context))
+                is Float -> sb.append(PhpValue.PhpFloat(p.toDouble()).toPhpString(context))
                 is String -> sb.append(p)
                 is PhpValue.PhpString -> sb.append(p.asUtf8String())
                 is PhpValue -> sb.append(p.toPhpString(context))
@@ -163,20 +196,31 @@ class KphpDynamoRuntimeHooks(
     }
 
     private fun isCompiledPhpObject(raw: Any): Boolean {
-        if (raw is Boolean || raw is Number || raw is Char || raw is ByteArray ||
-            raw is List<*> || raw is Map<*, *> || raw is com.nexustools.jitdynamo.spi.DynamoForeignValue ||
-            raw in precompiledArtifactObjects
+        if (raw is PhpValue || raw is PhpThrowable || raw is com.nexustools.jitdynamo.spi.DynamoForeignValue) {
+            return false
+        }
+        if (raw is DynamoShapeObject) {
+            return raw !in precompiledArtifactObjects
+        }
+        if (raw is Boolean || raw is Number || raw is Char || raw is String || raw is ByteArray ||
+            raw is List<*> || raw is Map<*, *> || raw in precompiledArtifactObjects
         ) {
             return false
         }
-        val simpleName = raw::class.simpleName ?: return false
-        val qn = raw::class.qualifiedName
-        val mod = compiledModule?.declaration
-        if (mod != null && mod.classes.any { it.name == simpleName || it.qualifiedName == qn }) {
-            return true
-        }
-        if (raw is PhpThrowable) return false
-        return raw is DynamoShapeObject || (qn != null && context.tryResolveClass(resolvePhpClassName(qn)) != null)
+        val cls = raw::class
+        compiledObjectClassCache[cls]?.let { return it }
+        val simpleName = cls.simpleName
+        val qn = cls.qualifiedName
+        val isCompiled = (simpleName != null && simpleName in compiledClassSimpleNames) ||
+            (qn != null && (qn in compiledClassQualifiedNames || context.tryResolveClass(resolvePhpClassName(qn)) != null))
+        compiledObjectClassCache[cls] = isCompiled
+        return isCompiled
+    }
+
+    private fun resolveShapeSlot(shape: DynamoShapeObject, clean: String): Int {
+        val direct = shape.resolveDynamoSlot(clean)
+        if (direct >= 0) return direct
+        return shape.resolveDynamoSlot("\$$clean")
     }
 
     private fun resolveCompiledClassMeta(raw: Any): PhpClassMeta {
@@ -197,16 +241,19 @@ class KphpDynamoRuntimeHooks(
         }
         if (syncingObjects.add(key)) {
             try {
-                for ((propName, propMeta) in meta.properties) {
-                    if (propMeta.isStatic) continue
-                    val (found, fieldVal) = KphpCompilerBackend.readCompiledObjectField(raw, propName)
-                    if (found) {
-                        val synced = when {
-                            fieldVal != null -> toPhpValue(fieldVal)
-                            wrapper.hasProperty(propName) -> PhpValue.PhpNull
-                            else -> propMeta.defaultValue
+                if (raw is DynamoShapeObject) {
+                    for ((propName, propMeta) in meta.properties) {
+                        if (propMeta.isStatic) continue
+                        val slot = resolveShapeSlot(raw, propName)
+                        if (slot >= 0) {
+                            val fieldVal = raw.readDynamoSlot(slot)
+                            val synced = when {
+                                fieldVal != null -> toPhpValue(fieldVal)
+                                wrapper.hasProperty(propName) -> PhpValue.PhpNull
+                                else -> propMeta.defaultValue
+                            }
+                            wrapper.writePropertyRaw(propName, synced)
                         }
-                        wrapper.writePropertyRaw(propName, synced)
                     }
                 }
                 dynamicHostProps[key]?.forEach { (dynName, dynVal) ->
@@ -431,19 +478,22 @@ class KphpDynamoRuntimeHooks(
     }
 
     override fun getProperty(target: Any?, name: String): Any? {
-        if (target is DynamoShapeObject && target !is PhpValue.PhpObject) {
-            val slot = target.resolveDynamoSlot(name)
-            return if (slot >= 0) target.readDynamoSlot(slot) else null
-        }
         if (target != null && target !is PhpValue) {
             val clean = name.removePrefix("$")
-            val (found, raw) = KphpCompilerBackend.readCompiledObjectField(target, clean)
-            if (found && raw != null) return toPhpValue(raw)
+            var foundSlot = false
+            if (target is DynamoShapeObject) {
+                val slot = resolveShapeSlot(target, clean)
+                if (slot >= 0) {
+                    foundSlot = true
+                    val raw = target.readDynamoSlot(slot)
+                    if (raw != null) return toPhpValue(raw)
+                }
+            }
             val key = IdentityRef(target)
             dynamicHostProps[key]?.get(clean)?.let { return it }
             compiledObjectWrappers[key]?.readPropertyRaw(clean)?.let { return it }
             val meta = resolveCompiledClassMeta(target)
-            if (!found) {
+            if (!foundSlot) {
                 meta.properties[clean]?.let { return it.defaultValue }
             }
             if (meta.hasMagicGet) {
@@ -457,29 +507,32 @@ class KphpDynamoRuntimeHooks(
             if (clean == "name") return PhpValue.PhpString.fromString(phpTarget.caseName)
             if (clean == "value" && phpTarget.backingValue != null) return phpTarget.backingValue!!
         }
-        if (phpTarget is PhpValue.PhpObject && phpTarget.nativeData != null && isCompiledPhpObject(phpTarget.nativeData!!)) {
-            val clean = name.removePrefix("$")
-            val (found, raw) = KphpCompilerBackend.readCompiledObjectField(phpTarget.nativeData!!, clean)
-            if (found && raw != null) return toPhpValue(raw)
+        if (phpTarget is PhpValue.PhpObject) {
+            val native = phpTarget.nativeData
+            if (native is DynamoShapeObject && isCompiledPhpObject(native)) {
+                val clean = name.removePrefix("$")
+                val slot = resolveShapeSlot(native, clean)
+                if (slot >= 0) {
+                    val raw = native.readDynamoSlot(slot)
+                    if (raw != null) return toPhpValue(raw)
+                }
+            }
         }
         return context.getProperty(phpTarget, name)
     }
 
     override fun setProperty(target: Any?, name: String, value: Any?) {
         val phpVal = toPhpValue(value)
-        if (target is DynamoShapeObject && target !is PhpValue.PhpObject) {
-            val slot = target.resolveDynamoSlot(name)
-            if (slot >= 0) {
-                target.writeDynamoSlot(slot, phpVal)
-                return
-            }
-        }
         if (target != null && target !is PhpValue) {
             val clean = name.removePrefix("$")
             val key = IdentityRef(target)
-            if (KphpCompilerBackend.writeCompiledObjectField(target, clean, phpVal)) {
-                compiledObjectWrappers[key]?.writePropertyRaw(clean, phpVal)
-                return
+            if (target is DynamoShapeObject) {
+                val slot = resolveShapeSlot(target, clean)
+                if (slot >= 0) {
+                    target.writeDynamoSlot(slot, phpVal)
+                    compiledObjectWrappers[key]?.writePropertyRaw(clean, phpVal)
+                    return
+                }
             }
             if (isCompiledPhpObject(target)) {
                 val meta = resolveCompiledClassMeta(target)
@@ -493,10 +546,24 @@ class KphpDynamoRuntimeHooks(
             }
         }
         val phpTarget = toPhpValue(target)
-        if (phpTarget is PhpValue.PhpObject && phpTarget.nativeData != null && isCompiledPhpObject(phpTarget.nativeData!!)) {
-            val clean = name.removePrefix("$")
-            if (!KphpCompilerBackend.writeCompiledObjectField(phpTarget.nativeData!!, clean, phpVal)) {
-                dynamicHostProps.getOrPut(IdentityRef(phpTarget.nativeData!!)) { LinkedHashMap() }[clean] = phpVal
+        if (phpTarget is PhpValue.PhpObject) {
+            val native = phpTarget.nativeData
+            if (native != null && isCompiledPhpObject(native)) {
+                val clean = name.removePrefix("$")
+                val wroteSlot = if (native is DynamoShapeObject) {
+                    val slot = resolveShapeSlot(native, clean)
+                    if (slot >= 0) {
+                        native.writeDynamoSlot(slot, phpVal)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if (!wroteSlot) {
+                    dynamicHostProps.getOrPut(IdentityRef(native)) { LinkedHashMap() }[clean] = phpVal
+                }
             }
         }
         context.setProperty(phpTarget, name, phpVal)
@@ -856,8 +923,9 @@ class KphpDynamoRuntimeHooks(
         is PhpValue.PhpObject -> {
             if (!value.classMeta.implementsInterface("Throwable")) {
                 PhpFatalError("Cannot throw objects that do not implement Throwable")
+            } else {
+                DynamoException(value)
             }
-            DynamoException(value)
         }
         else -> PhpFatalError("Can only throw objects implementing Throwable")
     }
@@ -946,9 +1014,17 @@ class KphpDynamoRuntimeHooks(
             val target = args.getOrNull(0)
             val prop = KphpIntrinsicOp.rawString(args.getOrNull(1), context).removePrefix("$")
             if (target != null && target !is PhpValue && isCompiledPhpObject(target)) {
-                val (found, raw) = KphpCompilerBackend.readCompiledObjectField(target, prop)
-                if (found && raw != null) raw !== PhpValue.PhpNull
-                else {
+                var foundAndNonNull: Boolean? = null
+                if (target is DynamoShapeObject) {
+                    val slot = resolveShapeSlot(target, prop)
+                    if (slot >= 0) {
+                        val raw = target.readDynamoSlot(slot)
+                        if (raw != null) foundAndNonNull = raw !== PhpValue.PhpNull
+                    }
+                }
+                if (foundAndNonNull != null) {
+                    foundAndNonNull
+                } else {
                     val key = IdentityRef(target)
                     val dyn = dynamicHostProps[key]?.get(prop) ?: compiledObjectWrappers[key]?.readPropertyRaw(prop)
                     dyn != null && dyn !is PhpValue.PhpNull
@@ -1102,9 +1178,27 @@ class KphpDynamoRuntimeHooks(
             ref.get()
         }
         KphpIntrinsicOp.PROP_REF -> {
-            val containerRef = toPhpRef(args.getOrNull(0))
+            val rawTarget = args.getOrNull(0)
             val propName = KphpIntrinsicOp.rawString(args.getOrNull(1), context)
-            context.getPropertyRef(containerRef, propName)
+            val clean = propName.removePrefix("$")
+            val containerRef = toPhpRef(rawTarget)
+            val phpObj = containerRef.get() as? PhpValue.PhpObject
+            val native = (rawTarget as? DynamoShapeObject) ?: (phpObj?.nativeData as? DynamoShapeObject)
+            val slot = if (native != null && isCompiledPhpObject(native)) resolveShapeSlot(native, clean) else -1
+            if (native != null && slot >= 0) {
+                object : PhpReference() {
+                    override fun get(): PhpValue = toPhpValue(this@KphpDynamoRuntimeHooks.getProperty(native, clean))
+                    override fun set(value: PhpValue): PhpValue {
+                        this@KphpDynamoRuntimeHooks.setProperty(native, clean, value)
+                        return value
+                    }
+                    override fun unset() {
+                        this@KphpDynamoRuntimeHooks.setProperty(native, clean, PhpValue.PhpNull)
+                    }
+                }
+            } else {
+                context.getPropertyRef(containerRef, propName)
+            }
         }
         KphpIntrinsicOp.IDX_REF -> {
             val containerRef = toPhpRef(args.getOrNull(0))
@@ -1193,11 +1287,19 @@ class KphpDynamoRuntimeHooks(
             context.popLightweightFrame()
             PhpValue.PhpNull
         }
-        KphpIntrinsicOp.SCOPE_DEPTH -> PhpValue.PhpInt(context.scopeStack.size.toLong())
+        KphpIntrinsicOp.SCOPE_DEPTH -> {
+            val packed = (context.scopeStack.size.toLong() shl 32) or (context.frameDepth.toLong() and 0xFFFFFFFFL)
+            PhpValue.PhpInt(packed)
+        }
         KphpIntrinsicOp.RESTORE_SCOPE_DEPTH -> {
-            val targetDepth = KphpIntrinsicOp.rawInt(args.getOrNull(0)).toInt().coerceAtLeast(0)
-            while (context.scopeStack.size > targetDepth) {
+            val packed = KphpIntrinsicOp.rawInt(args.getOrNull(0))
+            val targetScopeDepth = (packed ushr 32).toInt().coerceAtLeast(0)
+            val targetFrameDepth = (packed and 0xFFFFFFFFL).toInt().coerceAtLeast(0)
+            while (context.scopeStack.size > targetScopeDepth) {
                 context.popScope()
+            }
+            while (context.frameDepth > targetFrameDepth) {
+                context.popLightweightFrame()
             }
             PhpValue.PhpNull
         }
@@ -1348,17 +1450,15 @@ class KphpDynamoRuntimeHooks(
             val rightVal = toPhpValue(args.getOrNull(1))
             context.callCallable(rightVal, listOf(PhpLiteralCell(leftVal)))
         }
-        KphpIntrinsicOp.FOREACH_ENTRIES -> collectForeachEntries(toPhpValue(args.getOrNull(0)), byRef = KphpIntrinsicOp.rawBool(args.getOrNull(1)))
-        KphpIntrinsicOp.FOREACH_SIZE -> (args.getOrNull(0) as? List<*>)?.size?.toLong() ?: 0L
+        KphpIntrinsicOp.FOREACH_ENTRIES -> wrapForeachEntries(collectForeachEntries(toPhpValue(args.getOrNull(0)), byRef = KphpIntrinsicOp.rawBool(args.getOrNull(1))))
+        KphpIntrinsicOp.FOREACH_SIZE -> unwrapForeachEntries(args.getOrNull(0))?.size?.toLong() ?: 0L
         KphpIntrinsicOp.FOREACH_KEY -> {
-            @Suppress("UNCHECKED_CAST")
-            val list = args.getOrNull(0) as? List<Pair<PhpValue, Any?>> ?: return PhpValue.PhpNull
+            val list = unwrapForeachEntries(args.getOrNull(0)) ?: return PhpValue.PhpNull
             val idx = KphpIntrinsicOp.rawInt(args.getOrNull(1)).toInt()
             list.getOrNull(idx)?.first ?: PhpValue.PhpNull
         }
         KphpIntrinsicOp.FOREACH_VAL -> {
-            @Suppress("UNCHECKED_CAST")
-            val list = args.getOrNull(0) as? List<Pair<PhpValue, Any?>> ?: return PhpValue.PhpNull
+            val list = unwrapForeachEntries(args.getOrNull(0)) ?: return PhpValue.PhpNull
             val idx = KphpIntrinsicOp.rawInt(args.getOrNull(1)).toInt()
             list.getOrNull(idx)?.second ?: PhpValue.PhpNull
         }
@@ -1592,13 +1692,21 @@ class KphpDynamoRuntimeHooks(
     ): PhpFunction {
         val variadicIdx = params.indexOfFirst { it.isVariadic }
         val hasAnyByRef = params.any { it.byRef }
-        var cachedFn: DynamoCompiledFunction? = compiledFnCache[compiledFnId]
+        var cachedGen = -1L
+        var cachedFn: DynamoCompiledFunction? = null
         val meta = PhpFunction(
             name = phpName,
             parameters = params
         ) { _, callRefs ->
-            val fn = cachedFn ?: (resolveCompiledFnCached(compiledFnId)?.also { cachedFn = it })
-                ?: throw PhpFatalError("Compiled function '$compiledFnId' missing for $phpName()")
+            val gen = compiledModuleGeneration
+            val fn = if (cachedFn != null && cachedGen == gen) {
+                cachedFn
+            } else {
+                resolveCompiledFnCached(compiledFnId)?.also {
+                    cachedFn = it
+                    cachedGen = gen
+                }
+            } ?: throw PhpFatalError("Compiled function '$compiledFnId' missing for $phpName()")
             val rawArgs = packCallArgsFast(callRefs, params, variadicIdx, hasAnyByRef, prependReceiver = false, receiver = null)
             toPhpValue(fn.invoke(rawArgs, null))
         }
@@ -1619,13 +1727,21 @@ class KphpDynamoRuntimeHooks(
     ): PhpMethodMeta {
         val variadicIdx = params.indexOfFirst { it.isVariadic }
         val hasAnyByRef = params.any { it.byRef }
-        var cachedFn: DynamoCompiledFunction? = if (isAbstract) null else compiledFnCache[compiledFnId]
+        var cachedGen = -1L
+        var cachedFn: DynamoCompiledFunction? = null
         val invoker: ((PhpContext, PhpValue.PhpObject?, List<PhpReference>) -> PhpValue)? = if (isAbstract) {
             null
         } else {
             { _, receiver, callRefs ->
-                val fn = cachedFn ?: (resolveCompiledFnCached(compiledFnId)?.also { cachedFn = it })
-                    ?: throw PhpFatalError("Missing compiled method '$compiledFnId' on $ownerName::$mName()")
+                val gen = compiledModuleGeneration
+                val fn = if (cachedFn != null && cachedGen == gen) {
+                    cachedFn
+                } else {
+                    resolveCompiledFnCached(compiledFnId)?.also {
+                        cachedFn = it
+                        cachedGen = gen
+                    }
+                } ?: throw PhpFatalError("Missing compiled method '$compiledFnId' on $ownerName::$mName()")
                 val finalArgs = packCallArgsFast(
                     callRefs = callRefs,
                     params = params,
@@ -1730,7 +1846,8 @@ class KphpDynamoRuntimeHooks(
             } finally {
                 if (ownerMeta != null) context.popScope()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             PhpValue.PhpNull to false
         }
     }
@@ -1863,10 +1980,18 @@ class KphpDynamoRuntimeHooks(
             val (defVal, ok) = evalDescDefault(pd.defaultLiteral, pd.defaultInitFnId, ownerName)
             if (!ok) allResolved = false
             val getHook: ((PhpContext, PhpValue.PhpObject) -> PhpValue)? = pd.getHookFnId?.let { id ->
-                var cached: DynamoCompiledFunction? = compiledFnCache[id]
+                var cachedGen = -1L
+                var cached: DynamoCompiledFunction? = null
                 { ctx, obj ->
-                    val fn = cached ?: (resolveCompiledFnCached(id)?.also { cached = it })
-                        ?: throw PhpFatalError("Missing compiled property get hook '$id'")
+                    val gen = compiledModuleGeneration
+                    val fn = if (cached != null && cachedGen == gen) {
+                        cached
+                    } else {
+                        resolveCompiledFnCached(id)?.also {
+                            cached = it
+                            cachedGen = gen
+                        }
+                    } ?: throw PhpFatalError("Missing compiled property get hook '$id'")
                     ctx.pushScope(functionName = "\$${pd.name}::get", currentClass = obj.classMeta, targetObject = obj)
                     try {
                         toPhpValue(fn.invoke(arrayOf<Any?>(obj), null))
@@ -1876,10 +2001,18 @@ class KphpDynamoRuntimeHooks(
                 }
             }
             val setHook: ((PhpContext, PhpValue.PhpObject, PhpValue) -> Unit)? = pd.setHookFnId?.let { id ->
-                var cached: DynamoCompiledFunction? = compiledFnCache[id]
+                var cachedGen = -1L
+                var cached: DynamoCompiledFunction? = null
                 { ctx, obj, v ->
-                    val fn = cached ?: (resolveCompiledFnCached(id)?.also { cached = it })
-                        ?: throw PhpFatalError("Missing compiled property set hook '$id'")
+                    val gen = compiledModuleGeneration
+                    val fn = if (cached != null && cachedGen == gen) {
+                        cached
+                    } else {
+                        resolveCompiledFnCached(id)?.also {
+                            cached = it
+                            cachedGen = gen
+                        }
+                    } ?: throw PhpFatalError("Missing compiled property set hook '$id'")
                     ctx.pushScope(functionName = "\$${pd.name}::set", currentClass = obj.classMeta, targetObject = obj)
                     try {
                         fn.invoke(arrayOf<Any?>(obj, v), null)
@@ -2004,24 +2137,28 @@ class KphpDynamoRuntimeHooks(
     private fun createCompiledGenerator(stepFnName: String, stateArr: PhpValue.PhpArray): PhpValue.PhpGenerator {
         val genId = nextGeneratorId++
         val state = GeneratorStepState(stepFnName, stateArr)
-        generatorStepHolders[genId] = state
         return PhpValue.PhpGenerator(context) {
             var sent: PhpValue = PhpValue.PhpNull
             var pendingError: Any? = null
             try {
                 while (true) {
                     state.hasYielded = false
-                    val stepFn = compiledModule?.getFunction(state.stepFnName)
+                    val stepFn = resolveCompiledFnCached(state.stepFnName)
                         ?: throw PhpFatalError("Missing compiled generator step '${state.stepFnName}'")
-                    stepFn.invoke(
-                        arrayOf(
-                            PhpValue.PhpInt(genId.toLong()),
-                            state.stateArray,
-                            sent,
-                            pendingError
-                        ),
-                        null
-                    )
+                    generatorStepHolders[genId] = state
+                    try {
+                        stepFn.invoke(
+                            arrayOf(
+                                PhpValue.PhpInt(genId.toLong()),
+                                state.stateArray,
+                                sent,
+                                pendingError
+                            ),
+                            null
+                        )
+                    } finally {
+                        generatorStepHolders.remove(genId)
+                    }
                     pendingError = null
                     if (state.isDone || !state.hasYielded) {
                         break
@@ -2029,6 +2166,7 @@ class KphpDynamoRuntimeHooks(
                     try {
                         sent = yieldValue(state.yieldedValue, state.yieldedKey)
                     } catch (thrown: Throwable) {
+                        if (thrown is CancellationException || thrown is Error || thrown is PhpExitSignal) throw thrown
                         pendingError = wrapException(thrown)
                     }
                 }
@@ -2057,6 +2195,16 @@ class KphpDynamoRuntimeHooks(
             "getreturn" -> gen.getReturn()
             else -> throw PhpFatalError("Call to undefined method Generator::$methodName()")
         }
+    }
+
+    private fun wrapForeachEntries(entries: List<Pair<PhpValue, Any?>>): PhpValue.PhpObject =
+        PhpValue.PhpObject(foreachEntriesMeta, context).apply { nativeData = entries }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun unwrapForeachEntries(raw: Any?): List<Pair<PhpValue, Any?>>? = when (raw) {
+        is PhpValue.PhpObject -> raw.nativeData as? List<Pair<PhpValue, Any?>>
+        is List<*> -> raw as? List<Pair<PhpValue, Any?>>
+        else -> null
     }
 
     private fun collectForeachEntries(iterable: PhpValue, byRef: Boolean): List<Pair<PhpValue, Any?>> {
@@ -2273,7 +2421,7 @@ class KphpDynamoRuntimeHooks(
             val setFnId = row[6L]?.let { if (it is PhpValue.PhpNull) null else it.toPhpString(context).ifBlank { null } }
             val getHook: ((PhpContext, PhpValue.PhpObject) -> PhpValue)? = getFnId?.let { id ->
                 { ctx, obj ->
-                    val fn = compiledModule?.getFunction(id)
+                    val fn = resolveCompiledFnCached(id)
                         ?: throw PhpFatalError("Missing compiled property get hook '$id'")
                     ctx.pushScope(functionName = "\$$pName::get", currentClass = obj.classMeta, targetObject = obj)
                     try {
@@ -2285,7 +2433,7 @@ class KphpDynamoRuntimeHooks(
             }
             val setHook: ((PhpContext, PhpValue.PhpObject, PhpValue) -> Unit)? = setFnId?.let { id ->
                 { ctx, obj, v ->
-                    val fn = compiledModule?.getFunction(id)
+                    val fn = resolveCompiledFnCached(id)
                         ?: throw PhpFatalError("Missing compiled property set hook '$id'")
                     ctx.pushScope(functionName = "\$$pName::set", currentClass = obj.classMeta, targetObject = obj)
                     try {
@@ -2494,4 +2642,6 @@ class KphpDynamoRuntimeHooks(
 
     private fun coercePhpType(value: PhpValue, typeSpec: String, paramName: String): PhpValue =
         typeSpecPool.coerce(typeSpecPool.intern(typeSpec), value, paramName, context, strictTypes)
+
+    private val foreachEntriesMeta = PhpClassMeta("__kphp_foreach_entries")
 }

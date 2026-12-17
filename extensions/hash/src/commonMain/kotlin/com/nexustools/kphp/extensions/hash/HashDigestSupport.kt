@@ -2,6 +2,8 @@ package com.nexustools.kphp.extensions.hash
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.modules.crypto.KNodeCrypto
+import com.nexustools.kphp.runtime.PhpExitSignal
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Shared pure digest, HMAC, algorithm normalization, and hex formatting helpers
@@ -47,11 +49,13 @@ object HashDigestSupport {
         when (normalizedAlgo) {
             "md2" -> LegacyDigests.md2(data)
             "md4" -> LegacyDigests.md4(data)
+            "sha224" -> LegacyDigests.sha224(data)
             "crc32", "crc32b" -> LegacyDigests.crc32BytesBE(data)
             "adler32" -> LegacyDigests.adler32BytesBE(data)
             else -> try {
                 KNodeCrypto.createHash(normalizedAlgo).update(KNodeBuffer.wrap(data)).digest().toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 null
             }
         }
@@ -60,13 +64,29 @@ object HashDigestSupport {
         computeDigestBytesNormalized(normalizeAlgo(algoRaw), data)
 
     fun computeHmacBytesNormalized(normalizedAlgo: String, data: ByteArray, key: ByteArray): ByteArray? =
-        try {
-            KNodeCrypto.createHmac(normalizedAlgo, KNodeBuffer.wrap(key))
-                .update(KNodeBuffer.wrap(data))
-                .digest()
-                .toByteArray()
-        } catch (_: Throwable) {
-            null
+        if (normalizedAlgo == "sha224") {
+            val blockKey = ByteArray(64)
+            val normKey = if (key.size > 64) LegacyDigests.sha224(key) else key
+            normKey.copyInto(blockKey)
+            val iPad = ByteArray(64 + data.size)
+            val oPad = ByteArray(64 + 28)
+            for (i in 0 until 64) {
+                iPad[i] = (blockKey[i].toInt() xor 0x36).toByte()
+                oPad[i] = (blockKey[i].toInt() xor 0x5c).toByte()
+            }
+            data.copyInto(iPad, 64)
+            LegacyDigests.sha224(iPad).copyInto(oPad, 64)
+            LegacyDigests.sha224(oPad)
+        } else {
+            try {
+                KNodeCrypto.createHmac(normalizedAlgo, KNodeBuffer.wrap(key))
+                    .update(KNodeBuffer.wrap(data))
+                    .digest()
+                    .toByteArray()
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                null
+            }
         }
 
     fun computeHmacBytes(algoRaw: String, data: ByteArray, key: ByteArray): ByteArray? =

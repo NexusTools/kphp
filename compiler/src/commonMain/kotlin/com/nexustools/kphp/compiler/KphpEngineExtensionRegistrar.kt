@@ -37,6 +37,9 @@ class KphpEngineExtensionRegistrar(
     private val loadedExtensions = mutableListOf<KphpLoadedExtension>()
     private var lastErrorMessage: String? = null
 
+    var configVersion: Long = 0L
+        private set
+
     val optimizationDescriptors: List<Triple<String, String, ByteArray>>
         get() = optimizationDescriptorsList.toList()
 
@@ -76,6 +79,7 @@ class KphpEngineExtensionRegistrar(
                 override fun onInit(engine: PhpEngine) = Unit
             }
         }
+        configVersion++
     }
 
     override fun registerConstantNull(name: String) {
@@ -117,6 +121,7 @@ class KphpEngineExtensionRegistrar(
         if (astOptimizer != null) {
             optimizationRegistrar.registerAstOptFun(fn.registryName, astOptimizer)
         }
+        configVersion++
     }
 
     override fun registerFunctionWithEffects(
@@ -130,6 +135,7 @@ class KphpEngineExtensionRegistrar(
             val canonical = PhpIdentifiers.normalizeRegistryName(name)
             val effects: DynamoFunctionEffects = KphpAbiFunctionEffectFlags.toDynamoEffects(effectFlags)
             optimizationRegistrar.registerFunctionEffects(canonical, effects)
+            configVersion++
         }
     }
 
@@ -144,6 +150,7 @@ class KphpEngineExtensionRegistrar(
             mutableListOf<Triple<String, String, ByteArray>>()
         } as MutableList<Triple<String, String, ByteArray>>
         existing.add(Triple(kindTag, key, payload.copyOf()))
+        configVersion++
     }
 
     override fun registerIniDefault(key: String, value: String) {
@@ -152,6 +159,7 @@ class KphpEngineExtensionRegistrar(
         @Suppress("UNCHECKED_CAST")
         val map = engine.internalVars.getOrPut("ext_ini_defaults") { LinkedHashMap<String, String>() } as MutableMap<String, String>
         map[normKey] = value
+        configVersion++
     }
 
     override fun logMessage(level: Int, message: String) {
@@ -178,12 +186,14 @@ class KphpEngineExtensionRegistrar(
         }
         val loaded = KphpLoadedExtension(provider.descriptor, source = "provider:${provider.descriptor.name}")
         loadedExtensions.add(loaded)
+        configVersion++
         return loaded
     }
 
     fun loadAllBundled(): List<KphpLoadedExtension> {
         val loaded = KphpExtensionLoader.loadAllBundled(this)
         loadedExtensions.addAll(loaded)
+        configVersion++
         return loaded
     }
 
@@ -194,6 +204,7 @@ class KphpEngineExtensionRegistrar(
     ): KphpLoadedExtension {
         val loaded = KphpExtensionLoader.loadDynamicLibrary(path, extensionName, this, entryClassName)
         loadedExtensions.add(loaded)
+        configVersion++
         return loaded
     }
 
@@ -206,6 +217,7 @@ class KphpEngineExtensionRegistrar(
             hook()
         }
         shutdownHooks.clear()
+        configVersion++
     }
 
     companion object {

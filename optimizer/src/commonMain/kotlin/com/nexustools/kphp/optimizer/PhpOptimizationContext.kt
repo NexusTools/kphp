@@ -113,24 +113,96 @@ data class PhpOptimizationContext(
     }
 
     companion object {
-        fun normalizeSymbolName(name: String): String =
-            name.trimStart('\\').replace("\\", "$$").lowercase()
+        fun normalizeSymbolName(name: String): String {
+            val len = name.length
+            var start = 0
+            while (start < len && name[start] == '\\') start++
+            if (start >= len) return ""
+
+            var needsTransform = false
+            var hasNonAsciiUpper = false
+            for (i in start until len) {
+                val ch = name[i]
+                if (ch == '\\' || ch in 'A'..'Z') {
+                    needsTransform = true
+                } else if (ch.code > 0x7F && ch.lowercaseChar() != ch) {
+                    needsTransform = true
+                    hasNonAsciiUpper = true
+                }
+            }
+            if (!needsTransform) {
+                return if (start == 0) name else name.substring(start)
+            }
+            val sb = StringBuilder(len - start + 8)
+            for (i in start until len) {
+                val ch = name[i]
+                when {
+                    ch == '\\' -> sb.append("$$")
+                    ch in 'A'..'Z' -> sb.append((ch.code + 32).toChar())
+                    hasNonAsciiUpper && ch.code > 0x7F -> sb.append(ch.lowercaseChar())
+                    else -> sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
 
         fun normalizeConstantName(name: String): String {
-            val clean = if (name.startsWith('\\')) name.trimStart('\\') else name
-            if (clean.isEmpty()) return ""
-            val slashIdx = clean.lastIndexOf('\\')
-            val dollarIdx = clean.lastIndexOf("$$")
-            if (slashIdx < 0 && dollarIdx < 0) return clean
-            return if (slashIdx > dollarIdx) {
-                val prefix = clean.substring(0, slashIdx)
-                val shortName = clean.substring(slashIdx + 1)
-                if (prefix.isEmpty()) shortName else prefix.replace("\\", "$$").lowercase() + "$$" + shortName
-            } else {
-                val prefix = clean.substring(0, dollarIdx)
-                val shortName = clean.substring(dollarIdx + 2)
-                if (prefix.isEmpty()) shortName else prefix.replace("\\", "$$").lowercase() + "$$" + shortName
+            val len = name.length
+            var start = 0
+            while (start < len && name[start] == '\\') start++
+            if (start >= len) return ""
+
+            var lastSepEnd = -1
+            var prefixEnd = -1
+            var i = start
+            while (i < len) {
+                val ch = name[i]
+                if (ch == '\\') {
+                    prefixEnd = i
+                    lastSepEnd = i + 1
+                } else if (ch == '$' && i + 1 < len && name[i + 1] == '$') {
+                    prefixEnd = i
+                    lastSepEnd = i + 2
+                    i += 2
+                    continue
+                }
+                i++
             }
+            if (lastSepEnd < 0) {
+                return if (start == 0) name else name.substring(start)
+            }
+            if (prefixEnd <= start) {
+                return name.substring(lastSepEnd)
+            }
+
+            var needsPrefixTransform = false
+            var hasNonAsciiUpper = false
+            for (p in start until prefixEnd) {
+                val ch = name[p]
+                if (ch == '\\' || ch in 'A'..'Z') {
+                    needsPrefixTransform = true
+                } else if (ch.code > 0x7F && ch.lowercaseChar() != ch) {
+                    needsPrefixTransform = true
+                    hasNonAsciiUpper = true
+                }
+            }
+            if (!needsPrefixTransform && lastSepEnd - prefixEnd == 2 && name[prefixEnd] == '$') {
+                return if (start == 0) name else name.substring(start)
+            }
+
+            val sb = StringBuilder(len - start + 4)
+            for (p in start until prefixEnd) {
+                val ch = name[p]
+                when {
+                    ch == '\\' -> sb.append("$$")
+                    ch in 'A'..'Z' -> sb.append((ch.code + 32).toChar())
+                    hasNonAsciiUpper && ch.code > 0x7F -> sb.append(ch.lowercaseChar())
+                    else -> sb.append(ch)
+                }
+            }
+            sb.append("$$")
+            sb.append(name, lastSepEnd, len)
+            return sb.toString()
         }
     }
 }

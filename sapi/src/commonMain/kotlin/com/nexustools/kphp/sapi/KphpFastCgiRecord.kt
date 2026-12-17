@@ -152,16 +152,38 @@ data class KphpFastCgiRecord(
         }
 
         fun encodeNameValuePairs(params: Map<String, String>): ByteArray {
-            val out = mutableListOf<Byte>()
+            if (params.isEmpty()) return ByteArray(0)
+            var buf = ByteArray(maxOf(64, params.size * 32))
+            var pos = 0
+            fun ensure(extra: Int) {
+                val needed = pos + extra
+                if (needed <= buf.size) return
+                buf = buf.copyOf(maxOf(needed, buf.size * 2))
+            }
+            fun writeLen(len: Int) {
+                if (len < 128) {
+                    ensure(1)
+                    buf[pos++] = len.toByte()
+                } else {
+                    ensure(4)
+                    buf[pos++] = (((len ushr 24) and 0x7F) or 0x80).toByte()
+                    buf[pos++] = ((len ushr 16) and 0xFF).toByte()
+                    buf[pos++] = ((len ushr 8) and 0xFF).toByte()
+                    buf[pos++] = (len and 0xFF).toByte()
+                }
+            }
             for ((k, v) in params) {
                 val kb = k.encodeToByteArray()
                 val vb = v.encodeToByteArray()
-                writeLength(kb.size, out)
-                writeLength(vb.size, out)
-                for (b in kb) out.add(b)
-                for (b in vb) out.add(b)
+                writeLen(kb.size)
+                writeLen(vb.size)
+                ensure(kb.size + vb.size)
+                kb.copyInto(buf, destinationOffset = pos)
+                pos += kb.size
+                vb.copyInto(buf, destinationOffset = pos)
+                pos += vb.size
             }
-            return out.toByteArray()
+            return buf.copyOf(pos)
         }
 
         private fun readLength(bytes: ByteArray, pos: Int): Pair<Int, Int>? {
@@ -176,17 +198,6 @@ data class KphpFastCgiRecord(
                     ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
                     (bytes[pos + 3].toInt() and 0xFF)
                 len to (pos + 4)
-            }
-        }
-
-        private fun writeLength(len: Int, out: MutableList<Byte>) {
-            if (len < 128) {
-                out.add(len.toByte())
-            } else {
-                out.add((((len ushr 24) and 0x7F) or 0x80).toByte())
-                out.add(((len ushr 16) and 0xFF).toByte())
-                out.add(((len ushr 8) and 0xFF).toByte())
-                out.add((len and 0xFF).toByte())
             }
         }
 

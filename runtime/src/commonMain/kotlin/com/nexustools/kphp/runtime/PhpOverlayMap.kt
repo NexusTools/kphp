@@ -122,33 +122,58 @@ class PhpOverlayMap<K, V>(
     }
 
     private inner class OverlayIterator : MutableIterator<MutableMap.MutableEntry<K, V>> {
-        private val items: ArrayList<MutableMap.MutableEntry<K, V>> = ArrayList<MutableMap.MutableEntry<K, V>>(this@PhpOverlayMap.size).apply {
+        private val baseIter: Iterator<Map.Entry<K, V>>? =
+            if (!baseCleared) base.entries.iterator() else null
+        private var overlayIter: MutableIterator<MutableMap.MutableEntry<K, V>>? = null
+        private var inOverlayPhase: Boolean = false
+        private var nextEntry: MutableMap.MutableEntry<K, V>? = null
+        private var lastReturnedKey: K? = null
+        private var lastFromOverlayOnly: Boolean = false
+        private var canRemove: Boolean = false
+
+        private fun ensureNext() {
+            if (nextEntry != null) return
             val ov = overlay
             val ts = tombstones
-            if (!baseCleared) {
-                for ((k, v) in base) {
-                    if (ts != null && ts.contains(k)) continue
-                    val effective = if (ov != null && ov.containsKey(k)) ov[k] as V else v
-                    add(OverlayEntry(k, effective))
+            if (!inOverlayPhase) {
+                val bi = baseIter
+                if (bi != null) {
+                    while (bi.hasNext()) {
+                        val e = bi.next()
+                        val k = e.key
+                        if (ts != null && ts.contains(k)) continue
+                        @Suppress("UNCHECKED_CAST")
+                        val effective = if (ov != null && ov.containsKey(k)) ov[k] as V else e.value
+                        nextEntry = OverlayEntry(k, effective)
+                        return
+                    }
                 }
+                inOverlayPhase = true
+                overlayIter = ov?.entries?.iterator()
             }
-            if (ov != null) {
-                for ((k, v) in ov) {
-                    if (baseCleared || !base.containsKey(k)) {
-                        add(OverlayEntry(k, v))
+            val oi = overlayIter
+            if (oi != null) {
+                while (oi.hasNext()) {
+                    val e = oi.next()
+                    if (baseCleared || !base.containsKey(e.key)) {
+                        nextEntry = OverlayEntry(e.key, e.value)
+                        return
                     }
                 }
             }
         }
-        private var cursor: Int = 0
-        private var lastReturnedKey: K? = null
-        private var canRemove: Boolean = false
 
-        override fun hasNext(): Boolean = cursor < items.size
+        override fun hasNext(): Boolean {
+            ensureNext()
+            return nextEntry != null
+        }
 
         override fun next(): MutableMap.MutableEntry<K, V> {
-            val entry = items[cursor++]
+            ensureNext()
+            val entry = nextEntry ?: throw NoSuchElementException()
+            nextEntry = null
             lastReturnedKey = entry.key
+            lastFromOverlayOnly = inOverlayPhase
             canRemove = true
             return entry
         }
@@ -156,8 +181,13 @@ class PhpOverlayMap<K, V>(
         override fun remove() {
             check(canRemove) { "next() must be called before remove()" }
             canRemove = false
-            @Suppress("UNCHECKED_CAST")
-            this@PhpOverlayMap.remove(lastReturnedKey as K)
+            if (lastFromOverlayOnly) {
+                overlayIter?.remove()
+            } else {
+                @Suppress("UNCHECKED_CAST")
+                val key = lastReturnedKey as K
+                this@PhpOverlayMap.remove(key)
+            }
         }
     }
 }

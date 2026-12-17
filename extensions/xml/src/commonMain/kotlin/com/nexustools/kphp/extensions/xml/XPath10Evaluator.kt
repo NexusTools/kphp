@@ -55,7 +55,7 @@ class XPath10Evaluator(
         }
 
         // Top-level scalar function calls like count(...) or string(...)
-        val callMatch = Regex("""^([a-zA-Z_-]+)\((.*)\)$""", RegexOption.DOT_MATCHES_ALL).matchEntire(trimmed)
+        val callMatch = CALL_EXPR_REGEX.matchEntire(trimmed)
         if (callMatch != null && !trimmed.contains('/')) {
             val fn = callMatch.groupValues[1]
             val argRaw = callMatch.groupValues[2]
@@ -93,7 +93,7 @@ class XPath10Evaluator(
         }
         expr.toDoubleOrNull()?.let { return XPathValue.Num(it) }
 
-        val callMatch = Regex("""^([a-zA-Z_-]+)\((.*)\)$""", RegexOption.DOT_MATCHES_ALL).matchEntire(expr)
+        val callMatch = CALL_EXPR_REGEX.matchEntire(expr)
         if (callMatch != null && !expr.startsWith('/')) {
             return evaluateFunction(callMatch.groupValues[1], callMatch.groupValues[2], ctx, pos, size)
         }
@@ -150,7 +150,7 @@ class XPath10Evaluator(
             }
             "normalize-space" -> {
                 val s = args.getOrNull(0)?.let { evalExpr(it, ctx, pos, size).asString() } ?: ctx.textContent()
-                XPathValue.Str(s.trim().replace(Regex("\\s+"), " "))
+                XPathValue.Str(s.trim().replace(WHITESPACE_REGEX, " "))
             }
             "concat" -> {
                 XPathValue.Str(args.joinToString("") { evalExpr(it, ctx, pos, size).asString() })
@@ -300,35 +300,39 @@ class XPath10Evaluator(
                 nodeTest = "node()"
             }
             else -> {
-                axis = if (step.descendantOrSelf) "descendant" else "child"
+                axis = "child"
                 nodeTest = body
             }
         }
 
-        val candidates: List<XmlNodeModel> = if (step.descendantOrSelf && axis == "attribute") {
-            collectDescendantsAndSelf(context).flatMap { attributeNodes(it) }
-        } else if (step.descendantOrSelf && axisSplit >= 0 && axis != "descendant") {
-            collectDescendantsAndSelf(context).flatMap { collectAxis(axis, it) }
-        } else {
-            collectAxis(axis, context)
+        val isAttr = axis == "attribute"
+        fun evalForParent(parentCtx: XmlNodeModel): List<XmlNodeModel> {
+            var filtered = collectAxis(axis, parentCtx).filter { matchesNodeTest(it, nodeTest, isAttr) }
+            for (pred in predicates) {
+                val total = filtered.size
+                val next = mutableListOf<XmlNodeModel>()
+                for ((idx, node) in filtered.withIndex()) {
+                    val pos1 = idx + 1
+                    val valPred = evalExpr(pred, node, pos1, total)
+                    val keep = when (valPred) {
+                        is XPathValue.Num -> valPred.value.toInt() == pos1
+                        else -> valPred.asBool()
+                    }
+                    if (keep) next.add(node)
+                }
+                filtered = next
+            }
+            return filtered
         }
 
-        var filtered = candidates.filter { matchesNodeTest(it, nodeTest, axis == "attribute") }
-        for (pred in predicates) {
-            val total = filtered.size
-            val next = mutableListOf<XmlNodeModel>()
-            for ((idx, node) in filtered.withIndex()) {
-                val pos1 = idx + 1
-                val valPred = evalExpr(pred, node, pos1, total)
-                val keep = when (valPred) {
-                    is XPathValue.Num -> valPred.value.toInt() == pos1
-                    else -> valPred.asBool()
-                }
-                if (keep) next.add(node)
-            }
-            filtered = next
+        if (!step.descendantOrSelf) {
+            return evalForParent(context)
         }
-        return filtered
+        val combined = LinkedHashSet<XmlNodeModel>()
+        for (descCtx in collectDescendantsAndSelf(context)) {
+            combined.addAll(evalForParent(descCtx))
+        }
+        return combined.toList()
     }
 
     private fun collectAxis(axis: String, ctx: XmlNodeModel): List<XmlNodeModel> = when (axis) {
@@ -595,5 +599,10 @@ class XPath10Evaluator(
             }
         }
         return -1
+    }
+
+    companion object {
+        private val CALL_EXPR_REGEX = Regex("""^([a-zA-Z_-]+)\((.*)\)$""", RegexOption.DOT_MATCHES_ALL)
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

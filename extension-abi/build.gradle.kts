@@ -66,6 +66,7 @@ kotlin {
             api(project(":optimizer"))
             api("com.nexustools.jitdynamo:ir:0.1.0-SNAPSHOT")
             api("com.nexustools.jitdynamo:runtime-spi:0.1.0-SNAPSHOT")
+            implementation("com.nexustools.knode:common:0.1.0-SNAPSHOT")
         }
         val commonJest = maybeCreate("commonJest").apply {
             dependencies {

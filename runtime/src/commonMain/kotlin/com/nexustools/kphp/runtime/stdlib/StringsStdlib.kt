@@ -26,6 +26,10 @@ import kotlin.math.roundToLong
  * `htmlspecialchars*`/`htmlentities*`, `base64_*`, `bin2hex`/`hex2bin`, etc.).
  */
 object StringsStdlib {
+    private val NEWLINE_REGEX = Regex("(\r\n|\n\r|\r|\n)")
+    private val PARSE_STR_BRACKET_REGEX = Regex("\\[([^\\]]*)\\]")
+    private val ALLOWED_TAG_REGEX = Regex("<([a-zA-Z0-9:-]+)>")
+
     const val STR_PAD_LEFT: Int = 0
     const val STR_PAD_RIGHT: Int = 1
     const val STR_PAD_BOTH: Int = 2
@@ -569,7 +573,7 @@ object StringsStdlib {
             val s = (args.getOrNull(0)?.get() ?: PhpValue.PhpNull).toPhpString(ctx)
             val isXhtml = args.getOrNull(1)?.get()?.isTruthy() ?: true
             val tag = if (isXhtml) "<br />" else "<br>"
-            val out = s.replace(Regex("(\r\n|\n\r|\r|\n)")) { match -> tag + match.value }
+            val out = s.replace(NEWLINE_REGEX) { match -> tag + match.value }
             PhpValue.PhpString.fromString(out)
         },
         PhpFunction("str_repeat") { ctx, args ->
@@ -1324,7 +1328,7 @@ object StringsStdlib {
             if (base.isEmpty()) continue
 
             val subKeys = if (bracketStart >= 0) {
-                Regex("\\[([^\\]]*)\\]").findAll(rawName.substring(bracketStart)).map { it.groupValues[1] }.toList()
+                PARSE_STR_BRACKET_REGEX.findAll(rawName.substring(bracketStart)).map { it.groupValues[1] }.toList()
             } else {
                 emptyList()
             }
@@ -1448,16 +1452,130 @@ object StringsStdlib {
         val allowed: Set<String> = when (allowedArg) {
             null, PhpValue.PhpNull -> emptySet()
             is PhpValue.PhpArray -> allowedArg.values().mapTo(HashSet()) { it.toPhpString(ctx).trim('<', '>', '/').lowercase() }
-            else -> Regex("<([a-zA-Z0-9]+)>").findAll(allowedArg.toPhpString(ctx)).mapTo(HashSet()) {
+            else -> ALLOWED_TAG_REGEX.findAll(allowedArg.toPhpString(ctx)).mapTo(HashSet()) {
                 it.groupValues[1].lowercase()
             }
         }
-        val tagRegex = Regex("<!--([\\s\\S]*?)-->|<\\?(?:php)?([\\s\\S]*?)\\?>|<(/?)([a-zA-Z0-9]+)[^>]*>", RegexOption.IGNORE_CASE)
-        return tagRegex.replace(html) { match ->
-            val tagName = match.groupValues.getOrNull(4)?.lowercase() ?: ""
-            if (tagName.isNotEmpty() && tagName in allowed) match.value else ""
+        val len = html.length
+        if (len == 0) return ""
+        val sb = StringBuilder(len)
+        var i = 0
+        while (i < len) {
+            val ch = html[i]
+            if (ch != '<') {
+                sb.append(ch)
+                i++
+                continue
+            }
+            if (i + 1 >= len) {
+                sb.append('<')
+                break
+            }
+            val next = html[i + 1]
+            // HTML comment: <!-- ... -->
+            if (next == '!' && i + 3 < len && html[i + 2] == '-' && html[i + 3] == '-') {
+                val close = html.indexOf("-->", i + 4)
+                i = if (close >= 0) close + 3 else len
+                continue
+            }
+            // PHP / processing instruction: <? ... ?> (quote-aware)
+            if (next == '?') {
+                i += 2
+                var quote = '\u0000'
+                while (i < len) {
+                    val c = html[i]
+                    if (quote != '\u0000') {
+                        if (c == '\\' && i + 1 < len) {
+                            i += 2
+                            continue
+                        }
+                        if (c == quote) {
+                            quote = '\u0000'
+                        }
+                        i++
+                    } else if (c == '\'' || c == '"') {
+                        quote = c
+                        i++
+                    } else if (c == '?' && i + 1 < len && html[i + 1] == '>') {
+                        i += 2
+                        break
+                    } else {
+                        i++
+                    }
+                }
+                continue
+            }
+            // SGML declaration / DOCTYPE: <! ... >
+            if (next == '!') {
+                i += 2
+                var quote = '\u0000'
+                while (i < len) {
+                    val c = html[i]
+                    if (quote != '\u0000') {
+                        if (c == quote) quote = '\u0000'
+                    } else if (c == '\'' || c == '"') {
+                        quote = c
+                    } else if (c == '>') {
+                        i++
+                        break
+                    }
+                    i++
+                }
+                continue
+            }
+            // Regular / closing / self-closing HTML tag: </?name ... >
+            var nameStart = i + 1
+            if (next == '/') {
+                nameStart++
+            }
+            if (nameStart >= len || !isHtmlTagNameStart(html[nameStart])) {
+                sb.append('<')
+                i++
+                continue
+            }
+            var nameEnd = nameStart + 1
+            while (nameEnd < len && isHtmlTagNamePart(html[nameEnd])) {
+                nameEnd++
+            }
+            if (nameEnd < len) {
+                val afterName = html[nameEnd]
+                if (afterName != '>' && afterName != '/' && !afterName.isWhitespace()) {
+                    sb.append('<')
+                    i++
+                    continue
+                }
+            }
+            var j = nameEnd
+            var quote = '\u0000'
+            var closed = false
+            while (j < len) {
+                val c = html[j]
+                if (quote != '\u0000') {
+                    if (c == quote) quote = '\u0000'
+                } else if (c == '\'' || c == '"') {
+                    quote = c
+                } else if (c == '>') {
+                    j++
+                    closed = true
+                    break
+                }
+                j++
+            }
+            if (closed && allowed.isNotEmpty()) {
+                val tagName = html.substring(nameStart, nameEnd).lowercase()
+                if (tagName in allowed) {
+                    sb.append(html, i, j)
+                }
+            }
+            i = j
         }
+        return sb.toString()
     }
+
+    private fun isHtmlTagNameStart(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z'
+
+    private fun isHtmlTagNamePart(c: Char): Boolean =
+        isHtmlTagNameStart(c) || c in '0'..'9' || c == '-' || c == ':'
 
     private fun naturalCompare(a: String, b: String, caseInsensitive: Boolean): Int {
         var ia = 0

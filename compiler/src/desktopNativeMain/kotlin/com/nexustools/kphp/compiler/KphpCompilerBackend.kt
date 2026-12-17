@@ -2,6 +2,7 @@ package com.nexustools.kphp.compiler
 
 import com.nexustools.jitdynamo.interpreter.DynamoInterpreter
 import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
 import com.nexustools.jitdynamo.native.NativeArchitecture
@@ -32,19 +33,14 @@ internal actual object KphpCompilerBackend {
         classLoaderHandle: KphpClassLoaderHandle?,
         moduleKey: String?
     ): DynamoCompiledModule {
+        if (classLoaderHandle != null) {
+            val effectiveKey = moduleKey ?: "${module.packageName}.${module.name}"
+            return classLoaderHandle.compileModule(module, hooks, effectiveKey)
+        }
+
         val level = optimizationBundle?.level ?: options.optimizationLevel
         val registry = optimizationBundle?.intrinsicRegistry ?: DynamoPureIntrinsicRegistry.DEFAULT
         val passes = optimizationBundle?.irPasses ?: emptyList()
-        val optimizedModule = DynamoOptimizationPipeline(
-            level = level,
-            intrinsicRegistry = registry,
-            customPasses = passes
-        ).optimizeModule(module)
-
-        if (classLoaderHandle != null) {
-            val effectiveKey = moduleKey ?: "${optimizedModule.packageName}.${optimizedModule.name}"
-            return classLoaderHandle.compileModule(optimizedModule, hooks, effectiveKey)
-        }
 
         val targetTier = options.tier ?: defaultTier()
         val policy = DynamoTieringPolicy(
@@ -55,10 +51,15 @@ internal actual object KphpCompilerBackend {
         )
         return when (targetTier) {
             DynamoExecutionTier.INTERPRETER -> {
+                val optimizedModule = DynamoOptimizationPipeline(
+                    level = level,
+                    intrinsicRegistry = registry,
+                    customPasses = passes
+                ).optimizeModule(module)
                 DynamoInterpreter(
                     hooks = hooks,
                     tieringPolicy = policy,
-                    optimizationLevel = level
+                    optimizationLevel = DynamoOptimizationLevel.O0
                 ).compileModule(optimizedModule)
             }
             DynamoExecutionTier.NATIVE_JIT -> {
@@ -67,17 +68,22 @@ internal actual object KphpCompilerBackend {
                     optimizationLevel = level,
                     intrinsicRegistry = registry,
                     customPasses = passes
-                ).compileModule(optimizedModule, hooks)
+                ).compileModule(module, hooks)
             }
             DynamoExecutionTier.JVM_BYTECODE,
             DynamoExecutionTier.JVM_JAVAC -> {
                 if (!options.allowInterpreterFallback) {
                     throw UnsupportedOperationException("Execution tier $targetTier is not supported on Desktop Native target")
                 }
+                val optimizedModule = DynamoOptimizationPipeline(
+                    level = level,
+                    intrinsicRegistry = registry,
+                    customPasses = passes
+                ).optimizeModule(module)
                 DynamoInterpreter(
                     hooks = hooks,
                     tieringPolicy = policy,
-                    optimizationLevel = level
+                    optimizationLevel = DynamoOptimizationLevel.O0
                 ).compileModule(optimizedModule)
             }
         }
@@ -122,23 +128,33 @@ internal actual object KphpCompilerBackend {
                 manifestBuilder.appendLine("arch=${arch.name}")
                 manifestBuilder.appendLine("abi=${abi.name}")
                 manifestBuilder.appendLine("noop=$isNoop")
-                val combined = mutableListOf<Byte>()
-                val allFns = buildList {
-                    module.topLevelInit?.let { add(it) }
-                    addAll(module.functions)
-                    for (cls in module.classes) {
-                        addAll(cls.constructors.map { it.function })
-                        addAll(cls.methods.filter { it.function.blocks.isNotEmpty() }.map { it.function })
-                    }
+                val optimizedModule = irCompiler.optimizeModule(module)
+                val codegenCompiler = if (options.optimizationLevel == DynamoOptimizationLevel.O0) {
+                    irCompiler
+                } else {
+                    NativeIrCompiler(abi, optimizationLevel = DynamoOptimizationLevel.O0)
                 }
+                val seenIds = HashSet<String>()
+                val allFns = optimizedModule.allFunctions().filter { fn ->
+                    fn.blocks.isNotEmpty() && !fn.isGenerator && seenIds.add(fn.id)
+                }
+                val compiledChunks = ArrayList<ByteArray>(allFns.size)
+                var totalBytes = 0
                 for (fn in allFns) {
-                    val unit = irCompiler.compile(fn)
-                    binaries["${fn.id}.bin"] = unit.machineCode
-                    manifestBuilder.appendLine("fn=${fn.id};offset=${combined.size};size=${unit.machineCode.size}")
-                    for (b in unit.machineCode) combined.add(b)
+                    val unit = codegenCompiler.compile(fn)
+                    val code = unit.machineCode
+                    binaries["${fn.id}.bin"] = code
+                    manifestBuilder.appendLine("fn=${fn.id};offset=$totalBytes;size=${code.size}")
+                    compiledChunks.add(code)
+                    totalBytes += code.size
                 }
                 val bundleKey = "${module.name.ifBlank { "PhpScript" }}.kphpbin"
-                val combinedArray = combined.toByteArray()
+                val combinedArray = ByteArray(totalBytes)
+                var writePos = 0
+                for (chunk in compiledChunks) {
+                    chunk.copyInto(combinedArray, destinationOffset = writePos)
+                    writePos += chunk.size
+                }
                 binaries[bundleKey] = combinedArray
                 val textSources = mapOf("kphp-native-manifest.txt" to manifestBuilder.toString())
                 if (outputPath.isNotBlank()) {
@@ -177,15 +193,18 @@ internal actual object KphpCompilerBackend {
 
     private fun writeTextSources(outputPath: String, sources: Map<String, String>) {
         if (outputPath.isBlank()) return
+        require('\u0000' !in outputPath) { "Invalid output path containing NUL byte" }
         KNodeFs.mkdirSync(outputPath, KNodeFsMkdirOptions(recursive = true))
+        val baseNorm = KNodePath.resolve(outputPath).replace('\\', '/').trimEnd('/')
         for ((relPath, content) in sources) {
+            require('\u0000' !in relPath) { "Invalid relative source path containing NUL byte" }
             val fullPath = KNodePath.join(outputPath, relPath)
+            val resolvedNorm = KNodePath.resolve(fullPath).replace('\\', '/')
+            require(resolvedNorm == baseNorm || resolvedNorm.startsWith("$baseNorm/")) {
+                "Path traversal detected outside output root: $relPath"
+            }
             KNodeFs.mkdirSync(KNodePath.dirname(fullPath), KNodeFsMkdirOptions(recursive = true))
             KNodeFs.writeTextFileSync(fullPath, content)
         }
     }
-
-    actual fun readCompiledObjectField(target: Any, name: String): Pair<Boolean, Any?> = false to null
-
-    actual fun writeCompiledObjectField(target: Any, name: String, value: Any?): Boolean = false
 }

@@ -20,6 +20,7 @@ import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -27,6 +28,7 @@ import com.nexustools.kphp.runtime.PhpMethodMeta
 import com.nexustools.kphp.runtime.PhpParameterMeta
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `hash` and password-hashing extension providing MD2/MD4/MD5/SHA1/SHA224/SHA256/SHA384/SHA512,
@@ -127,21 +129,43 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             registrar.optimizationRegistrar?.let { registerOptimizations(it) }
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
                 PhpValue.PhpNull -> registrar.registerConstantNull(k)
                 is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
                 is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -153,16 +177,16 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
                     is PhpValue.PhpString -> {
                         val b = res.asBytes()
-                        if (b.any { it == 0.toByte() }) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
                     }
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -197,7 +221,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             try {
                 val bytes = KNodeFs.readFileSync(path).toByteArray()
                 formatDigest(HashDigestSupport.computeDigestBytesNormalized("md5", bytes)!!, raw)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 ctx.triggerError("md5_file($path): Failed to open stream", PhpError.E_WARNING)
                 PhpValue.PhpBool.FALSE
             }
@@ -215,7 +240,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             try {
                 val bytes = KNodeFs.readFileSync(path).toByteArray()
                 formatDigest(HashDigestSupport.computeDigestBytesNormalized("sha1", bytes)!!, raw)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 ctx.triggerError("sha1_file($path): Failed to open stream", PhpError.E_WARNING)
                 PhpValue.PhpBool.FALSE
             }
@@ -249,7 +275,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             val raw = args.getOrNull(2)?.get()?.isTruthy() == true
             val bytes = try {
                 KNodeFs.readFileSync(path).toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 ctx.triggerError("hash_file($path): Failed to open stream", PhpError.E_WARNING)
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
@@ -263,7 +290,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             val raw = args.getOrNull(2)?.get()?.isTruthy() == true
             val bytes = try {
                 KNodeFs.readFileSync(path).toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 ctx.triggerError("hash_file($path): Failed to open stream", PhpError.E_WARNING)
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
@@ -298,7 +326,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             val raw = args.getOrNull(3)?.get()?.isTruthy() == true
             val bytes = try {
                 KNodeFs.readFileSync(path).toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
             val mac = HashDigestSupport.computeHmacBytes(algo, bytes, key) ?: return@PhpFunction PhpValue.PhpBool.FALSE
@@ -312,7 +341,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             val raw = args.getOrNull(3)?.get()?.isTruthy() == true
             val bytes = try {
                 KNodeFs.readFileSync(path).toByteArray()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
             val mac = HashDigestSupport.computeHmacBytesNormalized(plan.normalizedAlgo, bytes, key)
@@ -614,7 +644,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
                 val hex = HashDigestSupport.toHex(derived)
                 PhpValue.PhpString.fromString(if (length > 0 && hex.length > length) hex.substring(0, length) else hex)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             PhpValue.PhpBool.FALSE
         }
     }
@@ -637,7 +668,8 @@ class HashExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
                 keylen = keylen
             ).toByteArray()
             PhpValue.PhpString.fromBytes(out)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             PhpValue.PhpBool.FALSE
         }
     }

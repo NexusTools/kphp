@@ -1,10 +1,12 @@
 package com.nexustools.kphp.runtime.stdlib
 
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
 import com.nexustools.kphp.runtime.PhpMethodMeta
 import com.nexustools.kphp.runtime.PhpProtocolNames
+import com.nexustools.kphp.runtime.PhpTypeError
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVisibility
 
@@ -49,12 +51,23 @@ object FiberStdlib {
                     val fiber = (self?.nativeData as? PhpValue.PhpFiber)
                         ?: throw PhpError("Uninitialized Fiber")
                     val exVal = args.getOrNull(0)?.get()
-                    val throwable = when (exVal) {
+                    val throwable: Throwable = when (exVal) {
                         is PhpValue.PhpObject -> {
-                            val msg = exVal.readPropertyRaw("message")?.toPhpString() ?: ""
-                            com.nexustools.kphp.runtime.PhpException(msg)
+                            if (!exVal.classMeta.implementsInterfaceCanonical(PhpProtocolNames.THROWABLE)) {
+                                throw PhpTypeError(
+                                    "Fiber::throw(): Argument #1 (\$exception) must be of type Throwable, ${exVal.classMeta.originalName} given"
+                                )
+                            }
+                            val native = exVal.nativeData
+                            if (native is Throwable) {
+                                native
+                            } else {
+                                DynamoException(exVal, exVal.readPropertyRaw("message")?.toPhpString() ?: "")
+                            }
                         }
-                        else -> com.nexustools.kphp.runtime.PhpException(exVal?.toPhpString() ?: "Fiber thrown")
+                        else -> throw PhpTypeError(
+                            "Fiber::throw(): Argument #1 (\$exception) must be of type Throwable"
+                        )
                     }
                     fiber.throwException(throwable)
                 },

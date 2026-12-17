@@ -125,6 +125,7 @@ class XmlNodeModel(
     var parent: XmlNodeModel? = null
     val children: MutableList<XmlNodeModel> = mutableListOf()
     val attributes: LinkedHashMap<String, AttrEntry> = LinkedHashMap()
+    val idAttributeNames: LinkedHashSet<String> = LinkedHashSet()
 
     fun rootDocument(): XmlNodeModel {
         if (nodeType == DOCUMENT_NODE) return this
@@ -177,7 +178,9 @@ class XmlNodeModel(
             newNode.children.clear()
             var insertAt = idx
             for (c in moved) {
-                c.parent?.removeChild(c)
+                if (c.parent != null && c.parent !== newNode) {
+                    c.parent?.removeChild(c)
+                }
                 c.parent = this
                 propagateOwnerDoc(c, rootDocument())
                 children.add(insertAt++, c)
@@ -223,6 +226,7 @@ class XmlNodeModel(
         for ((k, attr) in attributes) {
             copy.attributes[k] = attr.copy()
         }
+        copy.idAttributeNames.addAll(idAttributeNames)
         if (deep) {
             for (child in children) {
                 val clonedChild = child.cloneNode(true, targetOwner)
@@ -272,7 +276,41 @@ class XmlNodeModel(
         return attributes.values.any { it.localName == localName && it.namespaceUri == targetNs }
     }
 
-    fun removeAttribute(name: String): Boolean = attributes.remove(name) != null
+    fun removeAttribute(name: String): Boolean {
+        idAttributeNames.remove(name)
+        return attributes.remove(name) != null
+    }
+
+    fun setIdAttribute(name: String, isId: Boolean): Boolean {
+        if (!attributes.containsKey(name)) return false
+        if (isId) idAttributeNames.add(name) else idAttributeNames.remove(name)
+        return true
+    }
+
+    fun setIdAttributeNS(namespaceUri: String?, localName: String, isId: Boolean): Boolean {
+        val targetNs = namespaceUri?.ifEmpty { null }
+        val attr = attributes.values.firstOrNull { it.localName == localName && it.namespaceUri == targetNs }
+            ?: return false
+        if (isId) idAttributeNames.add(attr.name) else idAttributeNames.remove(attr.name)
+        return true
+    }
+
+    fun getElementById(id: String): XmlNodeModel? {
+        if (id.isEmpty()) return null
+        fun walk(node: XmlNodeModel): XmlNodeModel? {
+            for (c in node.children) {
+                if (c.nodeType == ELEMENT_NODE) {
+                    val isMatch = c.attributes.values.any { attr ->
+                        (attr.name == "id" || attr.name == "xml:id" || attr.name in c.idAttributeNames) && attr.value == id
+                    }
+                    if (isMatch) return c
+                    walk(c)?.let { return it }
+                }
+            }
+            return null
+        }
+        return walk(this)
+    }
 
     fun textContent(): String {
         return when (nodeType) {

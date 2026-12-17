@@ -1,7 +1,10 @@
 package com.nexustools.kphp.sapi
 
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.model.KNodeFsRmOptions
 import com.nexustools.knode.modules.fs.KNodeFs
+import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.modules.path.KNodePath
 import com.nexustools.kphp.compiler.KphpCompiler
 import com.nexustools.kphp.compiler.KphpCompilerOptions
@@ -13,6 +16,7 @@ import com.nexustools.kphp.runtime.PhpResponse
 import com.nexustools.kphp.runtime.PhpThrowable
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.Superglobals
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Shared HTTP / CGI / CLI request parsing, superglobal construction, MIME detection,
@@ -31,22 +35,53 @@ object KphpSapiRequestSupport {
 
     fun decodeUriComponent(raw: String, plusAsSpace: Boolean = true): String {
         val text = if (plusAsSpace) raw.replace('+', ' ') else raw
-        val bytes = ArrayList<Byte>(text.length)
+        var bytes = ByteArray(text.length)
+        var byteLen = 0
+        fun appendBytes(src: ByteArray) {
+            val needed = byteLen + src.size
+            if (needed > bytes.size) {
+                bytes = bytes.copyOf(maxOf(needed, bytes.size * 2))
+            }
+            src.copyInto(bytes, destinationOffset = byteLen)
+            byteLen += src.size
+        }
         var i = 0
         while (i < text.length) {
             if (text[i] == '%' && i + 2 < text.length) {
                 val hi = hexDigit(text[i + 1])
                 val lo = hexDigit(text[i + 2])
                 if (hi >= 0 && lo >= 0) {
-                    bytes.add(((hi shl 4) or lo).toByte())
+                    if (byteLen >= bytes.size) {
+                        bytes = bytes.copyOf(maxOf(byteLen + 1, bytes.size * 2))
+                    }
+                    bytes[byteLen++] = ((hi shl 4) or lo).toByte()
                     i += 3
                     continue
                 }
             }
-            for (b in text[i].toString().encodeToByteArray()) bytes.add(b)
+            val ch = text[i]
+            if (ch.code < 0x80) {
+                if (byteLen >= bytes.size) {
+                    bytes = bytes.copyOf(maxOf(byteLen + 1, bytes.size * 2))
+                }
+                bytes[byteLen++] = ch.code.toByte()
+            } else {
+                appendBytes(ch.toString().encodeToByteArray())
+            }
             i++
         }
-        return bytes.toByteArray().decodeToString()
+        return bytes.decodeToString(0, byteLen)
+    }
+
+    fun isValidOutgoingHeader(name: String, value: String): Boolean {
+        if (name.isBlank()) return false
+        for (ch in name) {
+            if (ch == '\r' || ch == '\n' || ch == '\u0000' || ch == ':') return false
+        }
+        for (ch in value) {
+            if (ch == '\r' || ch == '\n' || ch == '\u0000') return false
+        }
+        return true
     }
 
     fun parseQueryParams(query: String): LinkedHashMap<String, PhpValue> {
@@ -186,7 +221,6 @@ object KphpSapiRequestSupport {
         useIncrementalCache: Boolean = true
     ): HttpExecutionResponse {
         val stderrBuffer = StringBuilder()
-        val stdoutChunks = StringBuilder()
         val cwd = KNodePath.dirname(scriptFilename).ifEmpty { "." }
         val ctx = PhpContext(
             engine = compiler.engine,
@@ -195,13 +229,16 @@ object KphpSapiRequestSupport {
             superglobals = superglobals,
             iniOverrides = iniOverrides,
             hasServerResponseHandler = true,
-            stdoutSink = { chunk -> stdoutChunks.append(chunk) },
+            stdoutSink = null,
             stderrSink = { errChunk -> stderrBuffer.append(errChunk) }
         )
         ctx.phpInputBytes = phpInputBytes
 
         var exitCode = 0
         var isNoop = false
+        val status: Int
+        val headers: List<PhpResponse.HeaderEntry>
+        val bodyBytes: ByteArray
         try {
             val opts = compiler.options.copy(
                 fileLoader = fileLoader ?: compiler.options.fileLoader
@@ -230,6 +267,9 @@ object KphpSapiRequestSupport {
                 } finally {
                     compiled.close()
                 }
+                if (ctx.hasExited) {
+                    exitCode = ctx.exitCode
+                }
             }
         } catch (exit: PhpExitSignal) {
             exitCode = exit.exitCode
@@ -238,17 +278,19 @@ object KphpSapiRequestSupport {
             if (ctx.response.statusCode == 200) ctx.response.statusCode = 500
             exitCode = 255
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error) throw t
             stderrBuffer.appendLine("Fatal error: ${t.message ?: t::class.simpleName}")
             if (ctx.response.statusCode == 200) ctx.response.statusCode = 500
             exitCode = 255
         } finally {
+            status = ctx.response.statusCode
+            headers = ctx.response.headers.toList()
+            bodyBytes = ctx.outputBytes()
             ctx.close()
+            cleanupUploadedFiles(superglobals)
         }
 
-        val status = ctx.response.statusCode
         val statusMsg = reasonPhrase(status)
-        val headers = ctx.response.headers.toList()
-        val bodyBytes = (if (stdoutChunks.isNotEmpty()) stdoutChunks.toString() else ctx.outputText).encodeToByteArray()
 
         return HttpExecutionResponse(
             statusCode = status,
@@ -344,19 +386,63 @@ object KphpSapiRequestSupport {
         post: MutableMap<String, PhpValue>,
         files: MutableMap<String, PhpValue>
     ) {
-        val raw = bodyBytes.decodeToString()
-        val delim = "--$boundary"
-        val segments = raw.split(delim)
-        for (seg in segments) {
-            if (seg.isEmpty() || seg.startsWith("--")) continue
-            val headerEnd = seg.indexOf("\r\n\r\n")
-            val sepLen = if (headerEnd >= 0) 4 else 2
-            val idx = if (headerEnd >= 0) headerEnd else seg.indexOf("\n\n")
-            if (idx < 0) continue
-            val headerBlock = seg.substring(0, idx)
-            var valueStr = seg.substring(idx + sepLen)
-            if (valueStr.endsWith("\r\n")) valueStr = valueStr.dropLast(2)
-            else if (valueStr.endsWith("\n")) valueStr = valueStr.dropLast(1)
+        if (boundary.isEmpty()) return
+        val delimBytes = "--$boundary".encodeToByteArray()
+        val crlfcrlf = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+        val lflf = byteArrayOf('\n'.code.toByte(), '\n'.code.toByte())
+
+        var pos = indexOfBytes(bodyBytes, delimBytes, 0)
+        if (pos < 0) return
+        var uploadDir: String? = null
+        var fileIndex = 0
+
+        while (pos >= 0) {
+            var partStart = pos + delimBytes.size
+            if (partStart + 1 < bodyBytes.size &&
+                bodyBytes[partStart] == '-'.code.toByte() &&
+                bodyBytes[partStart + 1] == '-'.code.toByte()
+            ) {
+                break
+            }
+            if (partStart + 1 < bodyBytes.size &&
+                bodyBytes[partStart] == '\r'.code.toByte() &&
+                bodyBytes[partStart + 1] == '\n'.code.toByte()
+            ) {
+                partStart += 2
+            } else if (partStart < bodyBytes.size && bodyBytes[partStart] == '\n'.code.toByte()) {
+                partStart += 1
+            }
+
+            val nextDelim = indexOfBytes(bodyBytes, delimBytes, partStart)
+            if (nextDelim < 0) break
+
+            val headerEndCrLf = indexOfBytes(bodyBytes, crlfcrlf, partStart, nextDelim)
+            val sepLen: Int
+            val headerEnd: Int
+            if (headerEndCrLf >= 0) {
+                headerEnd = headerEndCrLf
+                sepLen = 4
+            } else {
+                val headerEndLf = indexOfBytes(bodyBytes, lflf, partStart, nextDelim)
+                if (headerEndLf < 0) {
+                    pos = nextDelim
+                    continue
+                }
+                headerEnd = headerEndLf
+                sepLen = 2
+            }
+
+            val headerBlock = bodyBytes.decodeToString(partStart, headerEnd)
+            val payloadStart = headerEnd + sepLen
+            var payloadEnd = nextDelim
+            if (payloadEnd - payloadStart >= 2 &&
+                bodyBytes[payloadEnd - 2] == '\r'.code.toByte() &&
+                bodyBytes[payloadEnd - 1] == '\n'.code.toByte()
+            ) {
+                payloadEnd -= 2
+            } else if (payloadEnd - payloadStart >= 1 && bodyBytes[payloadEnd - 1] == '\n'.code.toByte()) {
+                payloadEnd -= 1
+            }
 
             var fieldName: String? = null
             var fileName: String? = null
@@ -369,19 +455,80 @@ object KphpSapiRequestSupport {
                     partType = line.substringAfter(':').trim()
                 }
             }
-            val name = fieldName ?: continue
-            if (fileName != null) {
-                val fileEntry = PhpValue.PhpArray()
-                fileEntry["name"] = PhpValue.PhpString.fromString(fileName)
-                fileEntry["type"] = PhpValue.PhpString.fromString(partType)
-                fileEntry["size"] = PhpValue.PhpInt(valueStr.encodeToByteArray().size.toLong())
-                fileEntry["tmp_name"] = PhpValue.PhpString.EMPTY
-                fileEntry["error"] = PhpValue.PhpInt(0L)
-                files[name] = fileEntry
-            } else {
-                post[name] = PhpValue.PhpString.fromString(valueStr)
+            val name = fieldName
+            if (name != null) {
+                val payloadBytes = if (payloadEnd > payloadStart) {
+                    bodyBytes.copyOfRange(payloadStart, payloadEnd)
+                } else {
+                    ByteArray(0)
+                }
+                if (fileName != null) {
+                    val dir = uploadDir ?: KNodeFs.mkdtempSync(KNodePath.join(KNodeOs.tmpdir(), "kphp-upload-")).also {
+                        uploadDir = it
+                    }
+                    val tmpFilePath = KNodePath.join(dir, "upload_${fileIndex++}.tmp")
+                    KNodeFs.writeFileSync(tmpFilePath, KNodeBuffer.wrap(payloadBytes))
+                    val fileEntry = PhpValue.PhpArray()
+                    fileEntry["name"] = PhpValue.PhpString.fromString(fileName)
+                    fileEntry["type"] = PhpValue.PhpString.fromString(partType)
+                    fileEntry["size"] = PhpValue.PhpInt(payloadBytes.size.toLong())
+                    fileEntry["tmp_name"] = PhpValue.PhpString.fromString(tmpFilePath)
+                    fileEntry["error"] = PhpValue.PhpInt(0L)
+                    files[name] = fileEntry
+                } else {
+                    post[name] = PhpValue.PhpString.fromPreencodedBytes(payloadBytes)
+                }
+            }
+            pos = nextDelim
+        }
+    }
+
+    private fun cleanupUploadedFiles(superglobals: Superglobals) {
+        val filesArr = superglobals.filesArray
+        if (filesArr.isEmpty()) return
+        val dirsToRemove = LinkedHashSet<String>()
+        for ((_, entry) in filesArr.entriesList()) {
+            val arr = entry as? PhpValue.PhpArray ?: continue
+            val tmpVal = arr["tmp_name"] as? PhpValue.PhpString ?: continue
+            val tmpPath = tmpVal.asUtf8String()
+            if (tmpPath.isBlank()) continue
+            if (KNodeFs.existsSync(tmpPath)) {
+                KNodeFs.rmSync(tmpPath, KNodeFsRmOptions(force = true))
+            }
+            val parent = KNodePath.dirname(tmpPath)
+            if (KNodePath.basename(parent).startsWith("kphp-upload-")) {
+                dirsToRemove.add(parent)
             }
         }
+        for (dir in dirsToRemove) {
+            if (KNodeFs.existsSync(dir)) {
+                KNodeFs.rmSync(dir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+    }
+
+    private fun indexOfBytes(
+        haystack: ByteArray,
+        needle: ByteArray,
+        fromIndex: Int,
+        toIndex: Int = haystack.size
+    ): Int {
+        if (needle.isEmpty()) return fromIndex
+        val limit = minOf(toIndex, haystack.size) - needle.size
+        if (fromIndex > limit) return -1
+        val first = needle[0]
+        var i = fromIndex.coerceAtLeast(0)
+        while (i <= limit) {
+            if (haystack[i] == first) {
+                var j = 1
+                while (j < needle.size && haystack[i + j] == needle[j]) {
+                    j++
+                }
+                if (j == needle.size) return i
+            }
+            i++
+        }
+        return -1
     }
 
     private fun extractQuotedAttr(headerLine: String, attr: String): String? {

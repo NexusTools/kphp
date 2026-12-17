@@ -7,6 +7,8 @@ import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.modules.http.KNodeHttp
+import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpValue
@@ -51,16 +53,15 @@ val curlExtensionTestSuite: JestSuiteNode = jestSuite("CurlExtensionSuite") {
 
             val loop = KNodeEventLoop.current()
             var listening = false
-            loop.withCurrent {
-                server.listen(0, "127.0.0.1") {
-                    listening = true
+            val listenPromise = KNodePromise<Unit>(loop) { resolve, _ ->
+                loop.withCurrent {
+                    server.listen(0, "127.0.0.1") {
+                        listening = true
+                        resolve(Unit)
+                    }
                 }
             }
-            var spin = 0
-            while (!listening && spin++ < 1000) {
-                loop.runOnce()
-                if (!listening) curlSleepMillis(1L)
-            }
+            KphpAsyncBridge.awaitPromise(listenPromise, 5_000L)
             expect(listening).toBe(true)
 
             val port = server.address()!!.port
@@ -128,7 +129,7 @@ val curlExtensionTestSuite: JestSuiteNode = jestSuite("CurlExtensionSuite") {
                 ctx.callFunction("curl_multi_close", listOf(PhpLiteralCell(mh)))
             } finally {
                 val closePromise = server.close()
-                CurlSyncBridge.awaitPromise(closePromise, 5_000L)
+                KphpAsyncBridge.awaitPromise(closePromise, 5_000L)
             }
         }
     }

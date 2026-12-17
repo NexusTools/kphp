@@ -62,24 +62,50 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
     )
 
     override fun register(registrar: KphpExtensionRegistrar) {
+        registrar.registerIniDefault("session.use_strict_mode", "0")
         registrar.registerExtensionMetadata(descriptor)
         val engine = registrar.runtimeEngineHandle as? PhpEngine
         if (engine != null) {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -91,19 +117,23 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
     }
 
     override fun onInit(engine: PhpEngine) {
+        engine.registerIniDefault("session.use_strict_mode", "0")
         registerConstant("PHP_SESSION_DISABLED", PhpValue.PhpInt(PHP_SESSION_DISABLED.toLong()))
         registerConstant("PHP_SESSION_NONE", PhpValue.PhpInt(PHP_SESSION_NONE.toLong()))
         registerConstant("PHP_SESSION_ACTIVE", PhpValue.PhpInt(PHP_SESSION_ACTIVE.toLong()))
@@ -138,13 +168,13 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
                 "read" to PhpMethodMeta("read", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val h = (self?.nativeData as? FileSessionHandler) ?: FileSessionHandler().also { self?.nativeData = it }
                     val id = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
-                    PhpValue.PhpString.fromString(h.read(id))
+                    PhpValue.PhpString.fromBytes(h.readBytes(id))
                 },
                 "write" to PhpMethodMeta("write", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val h = (self?.nativeData as? FileSessionHandler) ?: FileSessionHandler().also { self?.nativeData = it }
                     val id = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
-                    val data = (args.getOrNull(1)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
-                    PhpValue.PhpBool.of(h.write(id, data))
+                    val data = (args.getOrNull(1)?.get() ?: PhpValue.PhpString.EMPTY).toPhpBytes()
+                    PhpValue.PhpBool.of(h.writeBytes(id, data))
                 },
                 "destroy" to PhpMethodMeta("destroy", PhpVisibility.PUBLIC) { ctx, self, args ->
                     val h = (self?.nativeData as? FileSessionHandler) ?: FileSessionHandler().also { self?.nativeData = it }
@@ -170,7 +200,15 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
             val prev = st.sessionId
             val newId = args.getOrNull(0)?.get()
             if (newId != null && newId !is PhpValue.PhpNull) {
-                st.sessionId = newId.toPhpString(ctx)
+                val candidate = newId.toPhpString(ctx)
+                if (candidate.isNotEmpty() && !isValidSessionId(candidate)) {
+                    ctx.triggerError(
+                        "session_id(): Session ID is too long or contains illegal characters. Valid characters are a-z, A-Z, 0-9 and '-,'",
+                        PhpError.E_WARNING
+                    )
+                    return@PhpFunction PhpValue.PhpBool.FALSE
+                }
+                st.sessionId = candidate
             }
             PhpValue.PhpString.fromString(prev)
         })
@@ -215,21 +253,33 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
             opts?.get("cookie_secure")?.takeIf { it !is PhpValue.PhpNull }?.let { st.cookieSecure = it.isTruthy() }
             opts?.get("cookie_httponly")?.takeIf { it !is PhpValue.PhpNull }?.let { st.cookieHttpOnly = it.isTruthy() }
             opts?.get("cookie_samesite")?.takeIf { it !is PhpValue.PhpNull }?.let { st.cookieSameSite = it.toPhpString(ctx) }
+            val strictMode = opts?.get("use_strict_mode")?.takeIf { it !is PhpValue.PhpNull }?.isTruthy()
+                ?: isIniTruthy(ctx.ini.get("session.use_strict_mode"))
+
+            if (!invokeOpen(ctx, st)) {
+                return@PhpFunction PhpValue.PhpBool.FALSE
+            }
 
             if (st.sessionId.isEmpty()) {
                 val cookieId = ctx.superglobals.cookieArray[st.sessionName]?.toPhpString(ctx)
                 st.sessionId = if (cookieId != null && isValidSessionId(cookieId)) cookieId else generateRandomSessionId()
-            }
-
-            if (!invokeOpen(ctx, st)) {
+            } else if (!isValidSessionId(st.sessionId)) {
+                ctx.triggerError(
+                    "session_start(): Session ID is too long or contains illegal characters. Valid characters are a-z, A-Z, 0-9 and '-,'",
+                    PhpError.E_WARNING
+                )
+                invokeClose(ctx, st)
                 return@PhpFunction PhpValue.PhpBool.FALSE
+            }
+            if (strictMode && !sessionExists(ctx, st, st.sessionId)) {
+                st.sessionId = generateRandomSessionId()
             }
 
             val raw = invokeRead(ctx, st, st.sessionId)
             val sessionArr = ctx.superglobals.sessionArray
             sessionArr.clear()
             if (raw.isNotEmpty()) {
-                PhpSessionSerializer.decode(ctx, raw, sessionArr)
+                PhpSessionSerializer.decodeBytes(ctx, raw, sessionArr)
             }
             ctx.vars["_SESSION"] = PhpVariableCell(sessionArr)
             st.status = PHP_SESSION_ACTIVE
@@ -273,7 +323,7 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
             val sessionArr = ctx.superglobals.sessionArray
             sessionArr.clear()
             if (raw.isNotEmpty()) {
-                PhpSessionSerializer.decode(ctx, raw, sessionArr)
+                PhpSessionSerializer.decodeBytes(ctx, raw, sessionArr)
             }
             ctx.vars["_SESSION"] = PhpVariableCell(sessionArr)
             PhpValue.PhpBool.TRUE
@@ -371,15 +421,15 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
             val st = getState(ctx)
             if (st.status != PHP_SESSION_ACTIVE) return@PhpFunction PhpValue.PhpBool.FALSE
             val currentSession = currentSessionArray(ctx)
-            PhpValue.PhpString.fromString(PhpSessionSerializer.encode(ctx, currentSession))
+            PhpValue.PhpString.fromBytes(PhpSessionSerializer.encodeBytes(ctx, currentSession))
         })
 
         registerFunction("session_decode", PhpFunction("session_decode") { ctx, args ->
             val st = getState(ctx)
             if (st.status != PHP_SESSION_ACTIVE) return@PhpFunction PhpValue.PhpBool.FALSE
-            val data = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
+            val data = (args.getOrNull(0)?.get() ?: PhpValue.PhpString.EMPTY).toPhpBytes()
             val currentSession = currentSessionArray(ctx)
-            PhpValue.PhpBool.of(PhpSessionSerializer.decode(ctx, data, currentSession))
+            PhpValue.PhpBool.of(PhpSessionSerializer.decodeBytes(ctx, data, currentSession))
         })
 
         registerFunction("session_gc", PhpFunction("session_gc") { ctx, _ ->
@@ -409,10 +459,22 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
     }
 
     private fun writeAndCloseSession(ctx: PhpContext, st: SessionContextState) {
-        val encoded = PhpSessionSerializer.encode(ctx, currentSessionArray(ctx))
+        val encoded = PhpSessionSerializer.encodeBytes(ctx, currentSessionArray(ctx))
         invokeWrite(ctx, st, st.sessionId, encoded)
         invokeClose(ctx, st)
         st.status = PHP_SESSION_NONE
+    }
+
+    private fun isIniTruthy(raw: String?): Boolean {
+        val v = raw?.trim()?.lowercase() ?: return false
+        return v == "1" || v == "true" || v == "on" || v == "yes"
+    }
+
+    private fun sessionExists(ctx: PhpContext, st: SessionContextState, id: String): Boolean {
+        if (st.customHandlerObject == null && st.customReadCb == null) {
+            return st.defaultHandler.exists(id)
+        }
+        return invokeRead(ctx, st, id).isNotEmpty()
     }
 
     private fun emitSessionCookie(ctx: PhpContext, st: SessionContextState) {
@@ -459,31 +521,31 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
         return st.defaultHandler.close()
     }
 
-    private fun invokeRead(ctx: PhpContext, st: SessionContextState, id: String): String {
+    private fun invokeRead(ctx: PhpContext, st: SessionContextState, id: String): ByteArray {
         val obj = st.customHandlerObject
-        if (obj != null) return ctx.callMethod(obj, "read", listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)))).toPhpString(ctx)
+        if (obj != null) return ctx.callMethod(obj, "read", listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)))).toPhpBytes()
         val cb = st.customReadCb
-        if (cb != null) return ctx.callCallable(cb, listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)))).toPhpString(ctx)
-        return st.defaultHandler.read(id)
+        if (cb != null) return ctx.callCallable(cb, listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)))).toPhpBytes()
+        return st.defaultHandler.readBytes(id)
     }
 
-    private fun invokeWrite(ctx: PhpContext, st: SessionContextState, id: String, data: String): Boolean {
+    private fun invokeWrite(ctx: PhpContext, st: SessionContextState, id: String, data: ByteArray): Boolean {
         val obj = st.customHandlerObject
         if (obj != null) {
             return ctx.callMethod(
                 obj,
                 "write",
-                listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)), PhpLiteralCell(PhpValue.PhpString.fromString(data)))
+                listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)), PhpLiteralCell(PhpValue.PhpString.fromBytes(data)))
             ).isTruthy()
         }
         val cb = st.customWriteCb
         if (cb != null) {
             return ctx.callCallable(
                 cb,
-                listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)), PhpLiteralCell(PhpValue.PhpString.fromString(data)))
+                listOf(PhpLiteralCell(PhpValue.PhpString.fromString(id)), PhpLiteralCell(PhpValue.PhpString.fromBytes(data)))
             ).isTruthy()
         }
-        return st.defaultHandler.write(id, data)
+        return st.defaultHandler.writeBytes(id, data)
     }
 
     private fun invokeDestroy(ctx: PhpContext, st: SessionContextState, id: String): Boolean {
@@ -515,5 +577,5 @@ class SessionExtension : PhpExtension(), KphpExtensionProvider {
     }
 
     private fun isValidSessionId(id: String): Boolean =
-        id.isNotEmpty() && id.length <= 128 && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == ',' }
+        FileSessionHandler.isValidSessionId(id)
 }

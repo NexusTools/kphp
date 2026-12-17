@@ -7,13 +7,13 @@ import platform.windows.FreeLibrary
 import platform.windows.GetLastError
 import platform.windows.GetProcAddress
 import platform.windows.HMODULE
-import platform.windows.LoadLibraryA
+import platform.windows.LoadLibraryW
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual object KphpNativeLibrarySupport {
     actual fun open(path: String): COpaquePointer {
-        val handle = LoadLibraryA(path)
-            ?: throw KphpExtensionLoadException("LoadLibraryA('$path') failed with Win32 error ${GetLastError()}")
+        val handle = LoadLibraryW(path)
+            ?: throw KphpExtensionLoadException("LoadLibraryW('$path') failed with Win32 error ${GetLastError()}")
         return handle
     }
 

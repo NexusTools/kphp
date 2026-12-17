@@ -4,6 +4,7 @@ import com.nexustools.knode.api.KNodeHttpIncomingMessage
 import com.nexustools.knode.api.KNodeHttpServer
 import com.nexustools.knode.api.KNodeHttpServerResponse
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.modules.fs.KNodeFs
 import com.nexustools.knode.modules.http.KNodeHttp
 import com.nexustools.knode.modules.path.KNodePath
@@ -76,14 +77,33 @@ class KphpHttpServer(
             val bodyBytes = KphpFastCgiRecord.combineBuffers(chunks)
             val rawUrl = req.url ?: "/"
             val (rawPath, queryString) = KphpSapiRequestSupport.splitRequestTarget(rawUrl)
-            val decodedPath = KphpSapiRequestSupport.decodeUriComponent(rawPath, plusAsSpace = false)
-            val resolved = resolveTarget(decodedPath)
-
-            if (resolved == null) {
-                res.statusCode = 404
+            if ('\u0000' in rawPath) {
+                res.statusCode = 400
                 res.setHeader("Content-Type", "text/plain; charset=UTF-8")
-                res.end(KNodeBuffer.from("Not Found: $decodedPath"))
+                res.end(KNodeBuffer.from("Bad Request"))
                 return@onEnd
+            }
+            val decodedPath = KphpSapiRequestSupport.decodeUriComponent(rawPath, plusAsSpace = false)
+            if ('\u0000' in decodedPath) {
+                res.statusCode = 400
+                res.setHeader("Content-Type", "text/plain; charset=UTF-8")
+                res.end(KNodeBuffer.from("Bad Request"))
+                return@onEnd
+            }
+            val resolved = when (val targetRes = resolveTarget(decodedPath)) {
+                is TargetResolution.Found -> targetRes.target
+                TargetResolution.Forbidden -> {
+                    res.statusCode = 403
+                    res.setHeader("Content-Type", "text/plain; charset=UTF-8")
+                    res.end(KNodeBuffer.from("Forbidden"))
+                    return@onEnd
+                }
+                TargetResolution.NotFound -> {
+                    res.statusCode = 404
+                    res.setHeader("Content-Type", "text/plain; charset=UTF-8")
+                    res.end(KNodeBuffer.from("Not Found: $decodedPath"))
+                    return@onEnd
+                }
             }
 
             if (!resolved.isPhp) {
@@ -131,6 +151,16 @@ class KphpHttpServer(
                 fileLoader = fileLoader
             )
 
+            for (h in exec.headers) {
+                if (!KphpSapiRequestSupport.isValidOutgoingHeader(h.name, h.value)) {
+                    val err = IllegalArgumentException("Invalid outgoing HTTP header '${h.name}'")
+                    errorHandler?.invoke(err)
+                    res.statusCode = 500
+                    res.setHeader("Content-Type", "text/plain; charset=UTF-8")
+                    res.end(KNodeBuffer.from("Internal Server Error"))
+                    return@onEnd
+                }
+            }
             res.statusCode = exec.statusCode
             var hasContentType = false
             var hasContentLength = false
@@ -158,37 +188,94 @@ class KphpHttpServer(
         val isPhp: Boolean
     )
 
-    private fun resolveTarget(urlPath: String): ResolvedTarget? {
-        val cleanRel = urlPath.trimStart('/')
-        val candidate = if (cleanRel.isEmpty()) documentRoot else KNodePath.join(documentRoot, cleanRel)
+    private sealed interface TargetResolution {
+        data class Found(val target: ResolvedTarget) : TargetResolution
+        data object Forbidden : TargetResolution
+        data object NotFound : TargetResolution
+    }
 
-        if (cleanRel.isEmpty() || urlPath.endsWith("/") || isDirectory(candidate)) {
+    private fun resolveTarget(urlPath: String): TargetResolution {
+        if ('\u0000' in urlPath) return TargetResolution.Forbidden
+        val normalizedUrl = urlPath.replace('\\', '/')
+        val cleanRel = normalizedUrl.trimStart('/')
+        val lexicalRoot = normalizeSep(KNodePath.resolve(documentRoot))
+        val lexicalCandidate = normalizeSep(
+            if (cleanRel.isEmpty()) lexicalRoot else KNodePath.resolve(lexicalRoot, cleanRel)
+        )
+        if (!isWithinRoot(lexicalRoot, lexicalCandidate)) {
+            return TargetResolution.Forbidden
+        }
+
+        val docRootExists = KNodeFs.existsSync(documentRoot)
+        val realRoot = if (docRootExists) {
+            try {
+                normalizeSep(KNodeFs.realpathSync(documentRoot))
+            } catch (_: KNodeException) {
+                lexicalRoot
+            }
+        } else {
+            lexicalRoot
+        }
+
+        fun checkRealContainment(path: String): Boolean {
+            if (!KNodeFs.existsSync(path)) return true
+            val realTarget = try {
+                normalizeSep(KNodeFs.realpathSync(path))
+            } catch (_: KNodeException) {
+                return false
+            }
+            return isWithinRoot(realRoot, realTarget)
+        }
+
+        val candidate = if (cleanRel.isEmpty()) documentRoot else KNodePath.join(documentRoot, cleanRel)
+        if (!checkRealContainment(candidate)) {
+            return TargetResolution.Forbidden
+        }
+
+        if (cleanRel.isEmpty() || normalizedUrl.endsWith("/") || isDirectory(candidate)) {
             val indexPhp = KNodePath.join(candidate, "index.php")
+            if (!checkRealContainment(indexPhp)) return TargetResolution.Forbidden
             if (KphpSapiRequestSupport.fileExists(indexPhp, fileLoader)) {
                 val sName = "/" + (if (cleanRel.isEmpty()) "index.php" else "$cleanRel/index.php").trimStart('/')
-                return ResolvedTarget(indexPhp, sName, isPhp = true)
+                return TargetResolution.Found(ResolvedTarget(indexPhp, sName, isPhp = true))
             }
             val indexHtml = KNodePath.join(candidate, "index.html")
+            if (!checkRealContainment(indexHtml)) return TargetResolution.Forbidden
             if (KphpSapiRequestSupport.fileExists(indexHtml, fileLoader)) {
                 val sName = "/" + (if (cleanRel.isEmpty()) "index.html" else "$cleanRel/index.html").trimStart('/')
-                return ResolvedTarget(indexHtml, sName, isPhp = false)
+                return TargetResolution.Found(ResolvedTarget(indexHtml, sName, isPhp = false))
             }
         }
         if (KphpSapiRequestSupport.fileExists(candidate, fileLoader)) {
             val isPhp = candidate.endsWith(".php", ignoreCase = true)
-            return ResolvedTarget(candidate, urlPath.ifEmpty { "/$cleanRel" }, isPhp = isPhp)
+            return TargetResolution.Found(ResolvedTarget(candidate, normalizedUrl.ifEmpty { "/$cleanRel" }, isPhp = isPhp))
         }
 
         if (!routerScript.isNullOrBlank()) {
-            return ResolvedTarget(routerScript, urlPath.ifEmpty { "/" }, isPhp = true)
+            return TargetResolution.Found(ResolvedTarget(routerScript, normalizedUrl.ifEmpty { "/" }, isPhp = true))
         }
-        return null
+        return TargetResolution.NotFound
+    }
+
+    private fun normalizeSep(path: String): String {
+        val norm = path.replace('\\', '/')
+        return if (norm.length > 1) norm.trimEnd('/') else norm
+    }
+
+    private fun isWithinRoot(root: String, target: String): Boolean {
+        if (target == root) return true
+        val prefix = if (root.endsWith("/")) root else "$root/"
+        return target.startsWith(prefix)
     }
 
     private fun isDirectory(path: String): Boolean {
         val norm = PhpFileLoader.canonicalizePath(path)
         if (!KNodeFs.existsSync(norm)) return false
-        return runCatching { KNodeFs.statSync(norm).isDirectory }.getOrElse { false }
+        return try {
+            KNodeFs.statSync(norm).isDirectory
+        } catch (_: KNodeException) {
+            false
+        }
     }
 
     private fun readStaticBytes(path: String): ByteArray? {

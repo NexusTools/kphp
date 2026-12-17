@@ -1,19 +1,16 @@
 package com.nexustools.kphp.extensions.hash
 
 import com.nexustools.jitdynamo.ir.DynamoBasicBlock
-import com.nexustools.jitdynamo.ir.DynamoClassDecl
-import com.nexustools.jitdynamo.ir.DynamoConstantPool
-import com.nexustools.jitdynamo.ir.DynamoEnumDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoModule
-import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPassContext
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPhase
+import com.nexustools.kphp.abi.KphpIrRewriteHelpers
 
 /**
  * Pluggable `jitdynamo` IR optimization pass for the `hash` extension.
@@ -43,7 +40,7 @@ class HashIrOptimizationPass : DynamoIrOptimizationPass {
             return updatedFn
         }
 
-        val rewritten = rewriteModuleFunctions(currentModule, ::transformFn)
+        val rewritten = KphpIrRewriteHelpers.rewriteModuleFunctions(currentModule, ::transformFn)
         return if (anyModuleChanged) {
             rewritten.copy(precompiledArtifactPool = currentModule.precompiledArtifactPool)
         } else {
@@ -118,7 +115,7 @@ class HashIrOptimizationPass : DynamoIrOptimizationPass {
                             continue
                         }
                         val crc = LegacyDigests.crc32(dataBytes)
-                        val (fNext, intIdx) = internInt(currentFn, crc)
+                        val (fNext, intIdx) = KphpIrRewriteHelpers.internInt(currentFn, crc)
                         currentFn = fNext
                         outInstrs.add(
                             DynamoInstruction(
@@ -289,7 +286,7 @@ class HashIrOptimizationPass : DynamoIrOptimizationPass {
         val (mNext, _) = context.internPrecompiledArtifact(module, descriptor)
         val planReg = allocReg()
         val (f1, loadPlan) = context.buildLoadPrecompiledObject(fn, planReg, descriptor, instr.line)
-        val (f2, symIdx) = internSymbol(f1, plannedCallee)
+        val (f2, symIdx) = KphpIrRewriteHelpers.internSymbol(f1, plannedCallee)
         val newArgs = instr.argRegs.copyOf()
         newArgs[0] = planReg
         return Triple(
@@ -311,12 +308,12 @@ class HashIrOptimizationPass : DynamoIrOptimizationPass {
         localConsts: MutableMap<Int, Any?>
     ): Pair<DynamoFunctionDecl, DynamoInstruction> = if (raw) {
         localConsts[dst] = bytes
-        val (fNext, bIdx) = internBytes(fn, bytes)
+        val (fNext, bIdx) = KphpIrRewriteHelpers.internBytes(fn, bytes)
         fNext to DynamoInstruction(opcode = DynamoOpcode.CONST_BYTES, dst = dst, constIndex = bIdx, line = line)
     } else {
         val hex = HashDigestSupport.toHex(bytes)
         localConsts[dst] = hex
-        val (fNext, sIdx) = internString(fn, hex)
+        val (fNext, sIdx) = KphpIrRewriteHelpers.internString(fn, hex)
         fNext to DynamoInstruction(opcode = DynamoOpcode.CONST_STR, dst = dst, constIndex = sIdx, line = line)
     }
 
@@ -404,129 +401,3 @@ class HashIrOptimizationPass : DynamoIrOptimizationPass {
         )
     }
 }
-
-private fun internSymbol(fn: DynamoFunctionDecl, symbol: String): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.symbols
-    for (i in existing.indices) {
-        if (existing[i] == symbol) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = pool.doubles,
-        strings = pool.strings,
-        symbols = existing + symbol,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internString(fn: DynamoFunctionDecl, value: String): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.strings
-    for (i in existing.indices) {
-        if (existing[i] == value) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = pool.doubles,
-        strings = existing + value,
-        symbols = pool.symbols,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internInt(fn: DynamoFunctionDecl, value: Long): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.ints
-    for (i in existing.indices) {
-        if (existing[i] == value) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = existing + value,
-        doubles = pool.doubles,
-        strings = pool.strings,
-        symbols = pool.symbols,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internBytes(fn: DynamoFunctionDecl, bytes: ByteArray): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.byteBlobs
-    for (i in existing.indices) {
-        if (existing[i].contentEquals(bytes)) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = pool.doubles,
-        strings = pool.strings,
-        symbols = pool.symbols,
-        byteBlobs = existing + bytes,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun rewriteFnAndNested(
-    fn: DynamoFunctionDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoFunctionDecl {
-    val transformedSelf = transform(fn)
-    if (transformedSelf.nestedFunctions.isEmpty()) return transformedSelf
-    return transformedSelf.copy(
-        nestedFunctions = transformedSelf.nestedFunctions.map { rewriteFnAndNested(it, transform) }
-    )
-}
-
-private fun rewriteClassFunctions(
-    cls: DynamoClassDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoClassDecl = cls.copy(
-    constructors = cls.constructors.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    methods = cls.methods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    staticMethods = cls.staticMethods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    nestedClasses = cls.nestedClasses.map { rewriteClassFunctions(it, transform) }
-)
-
-private fun rewriteEnumFunctions(
-    en: DynamoEnumDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoEnumDecl = en.copy(
-    methods = en.methods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    staticMethods = en.staticMethods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) }
-)
-
-private fun rewriteNamespaceFunctions(
-    ns: DynamoNamespaceDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoNamespaceDecl = ns.copy(
-    namespaces = ns.namespaces.map { rewriteNamespaceFunctions(it, transform) },
-    classes = ns.classes.map { rewriteClassFunctions(it, transform) },
-    enums = ns.enums.map { rewriteEnumFunctions(it, transform) },
-    functions = ns.functions.map { rewriteFnAndNested(it, transform) }
-)
-
-private fun rewriteModuleFunctions(
-    module: DynamoModule,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoModule = module.copy(
-    topLevelInit = module.topLevelInit?.let { rewriteFnAndNested(it, transform) },
-    functions = module.functions.map { rewriteFnAndNested(it, transform) },
-    classes = module.classes.map { rewriteClassFunctions(it, transform) },
-    enums = module.enums.map { rewriteEnumFunctions(it, transform) },
-    namespaces = module.namespaces.map { rewriteNamespaceFunctions(it, transform) }
-)

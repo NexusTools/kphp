@@ -1,6 +1,7 @@
 package com.nexustools.kphp.compiler
 
 import com.nexustools.knode.modules.fs.KNodeFs
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.optimizer.PhpFileLoader
 
 /**
@@ -16,6 +17,7 @@ class PhpWholeProgramCache(
     val perFileCache: PhpPerFileIrCache = PhpPerFileIrCache(),
     private val backendInvalidator: ((String) -> Unit)? = null
 ) : AutoCloseable {
+    private val lock = KNodePlatformLock()
     private val entries = LinkedHashMap<String, PhpWholeProgramCacheEntry>()
     private val listenerHooks = mutableListOf<(Collection<String>) -> Unit>()
 
@@ -25,10 +27,10 @@ class PhpWholeProgramCache(
         private set
 
     val size: Int
-        get() = entries.size
+        get() = lock.withLock { entries.size }
 
     fun addEvictionListener(listener: (Collection<String>) -> Unit) {
-        listenerHooks.add(listener)
+        lock.withLock { listenerHooks.add(listener) }
     }
 
     fun getIfValid(
@@ -36,7 +38,7 @@ class PhpWholeProgramCache(
         configSignature: String,
         customLoader: PhpFileLoader? = null
     ): PhpWholeProgramCacheEntry? {
-        val entry = entries[cacheKey] ?: return null
+        val entry = lock.withLock { entries[cacheKey] } ?: return null
         if (entry.closed || entry.configSignature != configSignature) {
             evictEntry(cacheKey, emptyList())
             return null
@@ -61,16 +63,21 @@ class PhpWholeProgramCache(
             evictEntry(cacheKey, changedPaths)
             return null
         }
-        hits++
+        lock.withLock { hits++ }
         return entry
     }
 
     fun put(entry: PhpWholeProgramCacheEntry) {
-        val prior = entries.put(entry.cacheKey, entry)
-        if (prior != null && prior !== entry) {
-            evictions++
-            prior.close()
+        val prior = lock.withLock {
+            val prev = entries.put(entry.cacheKey, entry)
+            if (prev != null && prev !== entry) {
+                evictions++
+                prev
+            } else {
+                null
+            }
         }
+        prior?.close()
     }
 
     fun invalidateFiles(changedPaths: Collection<String>): Int {
@@ -80,35 +87,48 @@ class PhpWholeProgramCache(
             perFileCache.invalidateFile(path)
             backendInvalidator?.invoke(path)
         }
-        val keysToEvict = entries.entries
-            .filter { (_, entry) ->
-                normalized.any { p ->
-                    entry.includedFiles.containsKey(p) ||
-                        entry.missingIncludeProbes.contains(p) ||
-                        entry.noopUnitPaths.contains(p) ||
-                        PhpFileLoader.canonicalizePath(entry.entryFile) == p
+        val evictedEntries = lock.withLock {
+            val keysToEvict = entries.entries
+                .filter { (_, entry) ->
+                    normalized.any { p ->
+                        entry.includedFiles.containsKey(p) ||
+                            entry.missingIncludeProbes.contains(p) ||
+                            entry.noopUnitPaths.contains(p) ||
+                            PhpFileLoader.canonicalizePath(entry.entryFile) == p
+                    }
+                }
+                .map { it.key }
+            val removedList = ArrayList<PhpWholeProgramCacheEntry>(keysToEvict.size)
+            for (key in keysToEvict) {
+                val removed = entries.remove(key)
+                if (removed != null) {
+                    evictions++
+                    removedList.add(removed)
                 }
             }
-            .map { it.key }
-        var evictedCount = 0
-        for (key in keysToEvict) {
-            if (evictEntry(key, normalized)) {
-                evictedCount++
-            }
+            removedList
         }
+        for (removed in evictedEntries) {
+            removed.close()
+        }
+        val listeners = lock.withLock { listenerHooks.toList() }
         if (normalized.isNotEmpty()) {
-            for (listener in listenerHooks) {
+            for (listener in listeners) {
                 listener(normalized)
             }
         }
-        return evictedCount
+        return evictedEntries.size
     }
 
-    fun getEntrySnapshot(cacheKey: String): PhpWholeProgramCacheEntry? = entries[cacheKey]
+    fun getEntrySnapshot(cacheKey: String): PhpWholeProgramCacheEntry? =
+        lock.withLock { entries[cacheKey] }
 
     private fun evictEntry(cacheKey: String, changedPaths: Collection<String>): Boolean {
-        val removed = entries.remove(cacheKey) ?: return false
-        evictions++
+        val removed = lock.withLock {
+            val rem = entries.remove(cacheKey) ?: return false
+            evictions++
+            rem
+        }
         for (path in changedPaths) {
             perFileCache.invalidateFile(path)
             backendInvalidator?.invoke(path)
@@ -137,10 +157,13 @@ class PhpWholeProgramCache(
     }
 
     override fun close() {
-        val all = entries.values.toList()
-        entries.clear()
+        val all = lock.withLock {
+            val list = entries.values.toList()
+            entries.clear()
+            evictions += list.size
+            list
+        }
         for (entry in all) {
-            evictions++
             entry.close()
         }
         perFileCache.clear()

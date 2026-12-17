@@ -11,6 +11,8 @@ import com.nexustools.knode.mysql.MysqlCapabilities
 import com.nexustools.knode.mysql.MysqlCharset
 import com.nexustools.knode.mysql.MysqlColumnType
 import com.nexustools.knode.mysql.MysqlWireCodec
+import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpValue
@@ -71,14 +73,15 @@ val mysqliExtensionTestSuite: JestSuiteNode = jestSuite("MysqliExtensionSuite") 
 
             val loop = KNodeEventLoop.current()
             var listening = false
-            loop.withCurrent {
-                server.listen(0, "127.0.0.1") { listening = true }
+            val listenPromise = KNodePromise<Unit>(loop) { resolve, _ ->
+                loop.withCurrent {
+                    server.listen(0, "127.0.0.1") {
+                        listening = true
+                        resolve(Unit)
+                    }
+                }
             }
-            var spin = 0
-            while (!listening && spin++ < 1000) {
-                loop.runOnce()
-                if (!listening) mysqliSleepMillis(1L)
-            }
+            KphpAsyncBridge.awaitPromise(listenPromise, 5_000L)
             expect(listening).toBe(true)
             val port = server.address()!!.port
 
@@ -132,7 +135,7 @@ val mysqliExtensionTestSuite: JestSuiteNode = jestSuite("MysqliExtensionSuite") 
                 expect(queriesSeen.contains("START TRANSACTION")).toBe(true)
                 expect(queriesSeen.contains("COMMIT")).toBe(true)
             } finally {
-                MysqliSyncBridge.awaitPromise(server.close(), 5_000L)
+                KphpAsyncBridge.awaitPromise(server.close(), 5_000L)
             }
         }
     }

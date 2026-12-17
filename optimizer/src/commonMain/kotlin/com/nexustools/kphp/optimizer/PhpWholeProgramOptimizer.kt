@@ -15,12 +15,13 @@ class PhpWholeProgramOptimizer(
     private val options: PhpWholeProgramOptions = PhpWholeProgramOptions()
 ) {
     fun optimize(entryFilePath: String, fileLoader: PhpFileLoader): PhpLinkedProgram {
-        val state = OptimizerState(fileLoader, options)
         val canonicalEntry = PhpFileLoader.canonicalizePath(entryFilePath)
         val env = PhpStaticEnv(isSequentialTopLevel = true)
         for ((k, v) in options.engineConfig.constants) {
             env.constants[PhpOptimizationContext.normalizeConstantName(k)] = PhpStaticEnv.ConstBinding.Known(v)
         }
+        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
+        val state = OptimizerState(fileLoader, options, intra)
 
         val entryProgram = state.loadAndParse(canonicalEntry)
             ?: throw UnresolvableDynamicImportException(
@@ -30,11 +31,13 @@ class PhpWholeProgramOptimizer(
                 message = "Entry file not found: $canonicalEntry"
             )
 
+        val entryCollector = state.collectForProgram(canonicalEntry, entryProgram)
+        val entryScope = intra.newScope(canonicalEntry)
         env.activeIncludeStack.add(canonicalEntry)
         var linkedStatements = processStatements(
             statements = entryProgram.statements,
-            currentFile = canonicalEntry,
-            currentNamespace = "",
+            scope = entryScope,
+            collector = entryCollector,
             env = env,
             state = state
         )
@@ -48,35 +51,31 @@ class PhpWholeProgramOptimizer(
 
         for (iter in 1..maxIter) {
             iterations = iter
-            val fpOptimizer = PhpIntraFileOptimizer(options.engineConfig, env)
+            intra.resetDirty()
             val collector = PhpDeclaredSymbolCollector.collect(
                 PhpProgram(linkedStatements, canonicalEntry)
             )
-            val nextStatements = fpOptimizer.optimizeStatements(
+            linkedStatements = intra.optimizeStatements(
                 statements = linkedStatements,
                 filePath = canonicalEntry,
                 collector = collector,
                 initialNamespace = "",
                 inFunctionScope = false
             )
-            val nextHelpers = helperUnits.map { unit ->
+            helperUnits = helperUnits.map { unit ->
                 val uCollector = PhpDeclaredSymbolCollector.collect(
                     PhpProgram(unit.statements, unit.sourcePath)
                 )
-                unit.copy(
-                    statements = fpOptimizer.optimizeStatements(
-                        statements = unit.statements,
-                        filePath = unit.sourcePath,
-                        collector = uCollector,
-                        initialNamespace = "",
-                        inFunctionScope = false
-                    )
+                val optUnitStmts = intra.optimizeStatements(
+                    statements = unit.statements,
+                    filePath = unit.sourcePath,
+                    collector = uCollector,
+                    initialNamespace = "",
+                    inFunctionScope = false
                 )
+                if (optUnitStmts === unit.statements) unit else unit.copy(statements = optUnitStmts)
             }
-            val changed = nextStatements != linkedStatements || nextHelpers != helperUnits
-            linkedStatements = nextStatements
-            helperUnits = nextHelpers
-            if (!changed) break
+            if (!intra.isDirty) break
         }
 
         val sortedAstPasses = options.engineConfig.astPasses
@@ -100,9 +99,8 @@ class PhpWholeProgramOptimizer(
                 }
                 unit.copy(statements = uProg.statements)
             }
-            val postPassOptimizer = PhpIntraFileOptimizer(options.engineConfig, env)
             val collector = PhpDeclaredSymbolCollector.collect(PhpProgram(linkedStatements, canonicalEntry))
-            linkedStatements = postPassOptimizer.optimizeStatements(
+            linkedStatements = intra.optimizeStatements(
                 statements = linkedStatements,
                 filePath = canonicalEntry,
                 collector = collector,
@@ -160,15 +158,20 @@ class PhpWholeProgramOptimizer(
 
     private class OptimizerState(
         val fileLoader: PhpFileLoader,
-        private val options: PhpWholeProgramOptions
+        private val options: PhpWholeProgramOptions,
+        val intra: PhpIntraFileOptimizer
     ) {
         val loadedFiles = LinkedHashSet<String>()
         val parsedCache = HashMap<String, PhpProgram>()
+        val collectorCache = HashMap<String, PhpDeclaredSymbolCollector>()
         val prunedFiles = mutableListOf<String>()
         val elidedOnceIncludes = mutableListOf<String>()
         val dynamicBoundaries = mutableListOf<String>()
         val helperUnits = mutableListOf<PhpLinkedHelperUnit>()
         var helperCounter = 0
+
+        fun collectForProgram(canonicalPath: String, program: PhpProgram): PhpDeclaredSymbolCollector =
+            collectorCache.getOrPut(canonicalPath) { PhpDeclaredSymbolCollector.collect(program) }
 
         fun loadAndParse(canonicalPath: String): PhpProgram? {
             parsedCache[canonicalPath]?.let { return it }
@@ -192,8 +195,8 @@ class PhpWholeProgramOptimizer(
 
     private fun processStatements(
         statements: List<PhpStatement>,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
@@ -202,10 +205,10 @@ class PhpWholeProgramOptimizer(
 
         for (stmt in statements) {
             if (terminated && !isHoistedOrLabel(stmt)) {
-                collectPrunedIncludes(listOf(stmt), currentFile, currentNamespace, env, state)
+                collectPrunedIncludes(listOf(stmt), scope, collector, env, state)
                 continue
             }
-            val processed = processStatement(stmt, currentFile, currentNamespace, env, state)
+            val processed = processStatement(stmt, scope, collector, env, state)
             for (p in processed) {
                 out.add(p)
                 if (p is PhpReturnStmt || p is PhpThrowStmt || p is PhpBreakStmt || p is PhpContinueStmt) {
@@ -228,52 +231,56 @@ class PhpWholeProgramOptimizer(
 
     private fun processStatement(
         stmt: PhpStatement,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-        val collector = EMPTY_COLLECTOR
+        val intra = state.intra
+        val currentNamespace = scope.namespace
 
         return when (stmt) {
             is PhpNamespaceStmt -> {
                 val nextNs = stmt.name?.removePrefix("\\") ?: ""
-                val inner = processStatements(stmt.statements, currentFile, nextNs, env, state)
+                val nsScope = intra.newScope(scope.filePath, nextNs, scope.inFunctionScope)
+                val inner = processStatements(stmt.statements, nsScope, collector, env, state)
                 listOf(stmt.copy(statements = inner))
             }
+            is PhpUseStmt -> {
+                intra.recordUseAliases(stmt, scope)
+                listOf(stmt)
+            }
             is PhpBlockStmt -> {
-                val inner = processStatements(stmt.statements, currentFile, currentNamespace, env, state)
+                val inner = processStatements(stmt.statements, scope, collector, env, state)
                 listOf(stmt.copy(statements = inner))
             }
             is PhpFunctionDecl -> {
                 val fqn = PhpDeclaredSymbolCollector.qualifyLower(currentNamespace, stmt.name)
                 env.definitelyDeclaredFunctions.add(fqn)
                 env.maybeDeclaredFunctions.add(fqn)
-                val optFn = intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = true)
-                optFn
+                intra.optimizeStatementInScope(stmt, scope, collector)
             }
             is PhpClassDecl -> {
                 stmt.name?.let {
                     val fqn = PhpDeclaredSymbolCollector.qualifyLower(currentNamespace, it)
                     env.definitelyDeclaredClasses.add(fqn)
                     env.maybeDeclaredClasses.add(fqn)
-                    recordClassConstantsInEnv(fqn, stmt.members, currentFile, currentNamespace, env, state)
+                    recordClassConstantsInEnv(fqn, stmt.members, scope, collector, env, state)
                 }
-                intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = false)
+                intra.optimizeStatementInScope(stmt, scope, collector)
             }
             is PhpInterfaceDecl -> {
                 val fqn = PhpDeclaredSymbolCollector.qualifyLower(currentNamespace, stmt.name)
                 env.definitelyDeclaredInterfaces.add(fqn)
                 env.maybeDeclaredInterfaces.add(fqn)
-                recordClassConstantsInEnv(fqn, stmt.members, currentFile, currentNamespace, env, state)
-                intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = false)
+                recordClassConstantsInEnv(fqn, stmt.members, scope, collector, env, state)
+                intra.optimizeStatementInScope(stmt, scope, collector)
             }
             is PhpTraitDecl -> {
                 val fqn = PhpDeclaredSymbolCollector.qualifyLower(currentNamespace, stmt.name)
                 env.definitelyDeclaredTraits.add(fqn)
                 env.maybeDeclaredTraits.add(fqn)
-                intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = false)
+                intra.optimizeStatementInScope(stmt, scope, collector)
             }
             is PhpEnumDecl -> {
                 val fqn = PhpDeclaredSymbolCollector.qualifyLower(currentNamespace, stmt.name)
@@ -281,14 +288,14 @@ class PhpWholeProgramOptimizer(
                 env.maybeDeclaredClasses.add(fqn)
                 env.definitelyDeclaredEnums.add(fqn)
                 env.maybeDeclaredEnums.add(fqn)
-                recordClassConstantsInEnv(fqn, stmt.members, currentFile, currentNamespace, env, state)
-                intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = false)
+                recordClassConstantsInEnv(fqn, stmt.members, scope, collector, env, state)
+                intra.optimizeStatementInScope(stmt, scope, collector)
             }
             is PhpConstStmt -> {
                 val newEntries = stmt.entries.map { entry ->
-                    val optVal = optimizeExprInEnv(entry.value, currentFile, currentNamespace, env, state)
+                    val optVal = optimizeExprInEnv(entry.value, scope, collector, env, state)
                     val constName = PhpDeclaredSymbolCollector.qualifyExact(currentNamespace, entry.name)
-                    val cVal = intra.evaluateExpression(optVal, currentFile, currentNamespace)
+                    val cVal = intra.evaluateExpressionInScope(optVal, scope, collector)
                     if (!env.constants.containsKey(constName)) {
                         env.constants[constName] = if (cVal != null) {
                             PhpStaticEnv.ConstBinding.Known(cVal)
@@ -300,60 +307,59 @@ class PhpWholeProgramOptimizer(
                 }
                 listOf(stmt.copy(entries = newEntries))
             }
-            is PhpIfStmt -> processIfStatement(stmt, currentFile, currentNamespace, env, state)
+            is PhpIfStmt -> processIfStatement(stmt, scope, collector, env, state)
             is PhpWhileStmt -> {
-                val cond = optimizeExprInEnv(stmt.condition, currentFile, currentNamespace, env, state)
-                val condVal = intra.evaluateExpression(cond, currentFile, currentNamespace)
+                val cond = optimizeExprInEnv(stmt.condition, scope, collector, env, state)
+                val condVal = intra.evaluateExpressionInScope(cond, scope, collector)
                 if (condVal != null && !condVal.isTruthy()) {
-                    collectPrunedIncludes(stmt.body, currentFile, currentNamespace, env, state)
+                    collectPrunedIncludes(stmt.body, scope, collector, env, state)
                     emptyList()
                 } else {
                     val bodyEnv = env.fork()
-                    val optBody = processStatements(stmt.body, currentFile, currentNamespace, bodyEnv, state)
+                    val optBody = processStatements(stmt.body, scope, collector, bodyEnv, state)
                     env.joinBranches(listOf(env.fork(), bodyEnv))
                     listOf(stmt.copy(condition = cond, body = optBody))
                 }
             }
-            is PhpExpressionStmt -> processExpressionStatement(stmt, currentFile, currentNamespace, env, state)
-            else -> intra.optimizeStatements(listOf(stmt), currentFile, collector, currentNamespace, inFunctionScope = false)
+            is PhpExpressionStmt -> processExpressionStatement(stmt, scope, collector, env, state)
+            else -> intra.optimizeStatementInScope(stmt, scope, collector)
         }
     }
 
     private fun processIfStatement(
         stmt: PhpIfStmt,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-        val cond = optimizeExprInEnv(stmt.condition, currentFile, currentNamespace, env, state)
-        val condVal = intra.evaluateExpression(cond, currentFile, currentNamespace)
+        val intra = state.intra
+        val cond = optimizeExprInEnv(stmt.condition, scope, collector, env, state)
+        val condVal = intra.evaluateExpressionInScope(cond, scope, collector)
 
         if (condVal != null) {
             if (condVal.isTruthy()) {
-                for (ei in stmt.elseIfs) collectPrunedIncludes(ei.statements, currentFile, currentNamespace, env, state)
-                stmt.elseStatements?.let { collectPrunedIncludes(it, currentFile, currentNamespace, env, state) }
-                return processStatements(stmt.thenStatements, currentFile, currentNamespace, env, state)
+                for (ei in stmt.elseIfs) collectPrunedIncludes(ei.statements, scope, collector, env, state)
+                stmt.elseStatements?.let { collectPrunedIncludes(it, scope, collector, env, state) }
+                return processStatements(stmt.thenStatements, scope, collector, env, state)
             }
 
             // Primary `if` is compile-time falsy
-            collectPrunedIncludes(stmt.thenStatements, currentFile, currentNamespace, env, state)
+            collectPrunedIncludes(stmt.thenStatements, scope, collector, env, state)
             var idx = 0
             while (idx < stmt.elseIfs.size) {
                 val ei = stmt.elseIfs[idx]
-                val eiIntra = PhpIntraFileOptimizer(options.engineConfig, env)
-                val eiCond = optimizeExprInEnv(ei.condition, currentFile, currentNamespace, env, state)
-                val eiVal = eiIntra.evaluateExpression(eiCond, currentFile, currentNamespace)
+                val eiCond = optimizeExprInEnv(ei.condition, scope, collector, env, state)
+                val eiVal = intra.evaluateExpressionInScope(eiCond, scope, collector)
                 if (eiVal != null) {
                     if (eiVal.isTruthy()) {
                         for (rem in stmt.elseIfs.drop(idx + 1)) {
-                            collectPrunedIncludes(rem.statements, currentFile, currentNamespace, env, state)
+                            collectPrunedIncludes(rem.statements, scope, collector, env, state)
                         }
-                        stmt.elseStatements?.let { collectPrunedIncludes(it, currentFile, currentNamespace, env, state) }
-                        return processStatements(ei.statements, currentFile, currentNamespace, env, state)
+                        stmt.elseStatements?.let { collectPrunedIncludes(it, scope, collector, env, state) }
+                        return processStatements(ei.statements, scope, collector, env, state)
                     }
-                    collectPrunedIncludes(ei.statements, currentFile, currentNamespace, env, state)
+                    collectPrunedIncludes(ei.statements, scope, collector, env, state)
                     idx++
                 } else {
                     // Remaining elseif chain starting at idx is dynamic
@@ -365,29 +371,30 @@ class PhpWholeProgramOptimizer(
                         isAlternateSyntax = stmt.isAlternateSyntax,
                         span = stmt.span
                     )
-                    return processDynamicIf(syntheticIf, eiCond, currentFile, currentNamespace, env, state)
+                    return processDynamicIf(syntheticIf, eiCond, scope, collector, env, state)
                 }
             }
             return stmt.elseStatements?.let {
-                processStatements(it, currentFile, currentNamespace, env, state)
+                processStatements(it, scope, collector, env, state)
             } ?: emptyList()
         }
 
-        return processDynamicIf(stmt, cond, currentFile, currentNamespace, env, state)
+        return processDynamicIf(stmt, cond, scope, collector, env, state)
     }
 
     private fun processDynamicIf(
         stmt: PhpIfStmt,
         optimizedCond: PhpExpression,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
+        val intra = state.intra
         val branchEnvs = mutableListOf<PhpStaticEnv>()
 
         val thenEnv = env.fork()
-        val optThen = processStatements(stmt.thenStatements, currentFile, currentNamespace, thenEnv, state)
+        val optThen = processStatements(stmt.thenStatements, scope, collector, thenEnv, state)
         branchEnvs.add(thenEnv)
 
         val optElseIfs = mutableListOf<PhpElseIfNode>()
@@ -395,23 +402,22 @@ class PhpWholeProgramOptimizer(
         var hasGuaranteedElse = false
 
         for ((idx, ei) in stmt.elseIfs.withIndex()) {
-            val eiIntra = PhpIntraFileOptimizer(options.engineConfig, env)
-            val eiCond = optimizeExprInEnv(ei.condition, currentFile, currentNamespace, env, state)
-            val eiVal = eiIntra.evaluateExpression(eiCond, currentFile, currentNamespace)
+            val eiCond = optimizeExprInEnv(ei.condition, scope, collector, env, state)
+            val eiVal = intra.evaluateExpressionInScope(eiCond, scope, collector)
             if (eiVal != null && !eiVal.isTruthy()) {
-                collectPrunedIncludes(ei.statements, currentFile, currentNamespace, env, state)
+                collectPrunedIncludes(ei.statements, scope, collector, env, state)
                 continue
             }
             val eiEnv = env.fork()
-            val eiBody = processStatements(ei.statements, currentFile, currentNamespace, eiEnv, state)
+            val eiBody = processStatements(ei.statements, scope, collector, eiEnv, state)
             branchEnvs.add(eiEnv)
             if (eiVal != null && eiVal.isTruthy()) {
                 trailingElse = eiBody
                 hasGuaranteedElse = true
                 for (rem in stmt.elseIfs.drop(idx + 1)) {
-                    collectPrunedIncludes(rem.statements, currentFile, currentNamespace, env, state)
+                    collectPrunedIncludes(rem.statements, scope, collector, env, state)
                 }
-                stmt.elseStatements?.let { collectPrunedIncludes(it, currentFile, currentNamespace, env, state) }
+                stmt.elseStatements?.let { collectPrunedIncludes(it, scope, collector, env, state) }
                 break
             }
             optElseIfs.add(ei.copy(condition = eiCond, statements = eiBody))
@@ -421,7 +427,7 @@ class PhpWholeProgramOptimizer(
             val elseStmts = stmt.elseStatements
             if (elseStmts != null) {
                 val elseEnv = env.fork()
-                trailingElse = processStatements(elseStmts, currentFile, currentNamespace, elseEnv, state)
+                trailingElse = processStatements(elseStmts, scope, collector, elseEnv, state)
                 branchEnvs.add(elseEnv)
             } else {
                 // Implicit fallthrough path where no branch executed
@@ -442,16 +448,16 @@ class PhpWholeProgramOptimizer(
 
     private fun processExpressionStatement(
         stmt: PhpExpressionStmt,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
         val expr = stmt.expression
         if (expr is PhpIncludeExpr) {
-            return processStatementInclude(expr, currentFile, currentNamespace, env, state)
+            return processStatementInclude(expr, scope, collector, env, state)
         }
-        val optExpr = optimizeExprInEnv(expr, currentFile, currentNamespace, env, state)
+        val optExpr = optimizeExprInEnv(expr, scope, collector, env, state)
         if (optExpr is PhpBoolLit || optExpr is PhpNullLit || optExpr is PhpIntLit || optExpr is PhpFloatLit || optExpr is PhpStringLit) {
             // Pure folded expression statement (e.g. `defined('X') || define('X', 1);` where X was already defined)
             return emptyList()
@@ -461,14 +467,14 @@ class PhpWholeProgramOptimizer(
 
     private fun processStatementInclude(
         includeExpr: PhpIncludeExpr,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): List<PhpStatement> {
-        val optPathExpr = optimizeExprInEnv(includeExpr.expression, currentFile, currentNamespace, env, state)
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-        val pathVal = intra.evaluateExpression(optPathExpr, currentFile, currentNamespace) as? StrVal
+        val currentFile = scope.filePath
+        val optPathExpr = optimizeExprInEnv(includeExpr.expression, scope, collector, env, state)
+        val pathVal = state.intra.evaluateExpressionInScope(optPathExpr, scope, collector) as? StrVal
             ?: return handleUnresolvableImportAsStatements(includeExpr.copy(expression = optPathExpr), currentFile, env, state)
 
         val canonicalTarget = PhpFileLoader.resolveRelativePath(currentFile, pathVal.value)
@@ -496,8 +502,10 @@ class PhpWholeProgramOptimizer(
         val targetProgram = state.loadAndParse(canonicalTarget)
             ?: return handleMissingStaticImportAsStatements(includeExpr, canonicalTarget, currentFile, env, state)
 
+        val targetCollector = state.collectForProgram(canonicalTarget, targetProgram)
+        val targetScope = state.intra.newScope(canonicalTarget)
         env.activeIncludeStack.add(canonicalTarget)
-        val includedStmts = processStatements(targetProgram.statements, canonicalTarget, "", env, state)
+        val includedStmts = processStatements(targetProgram.statements, targetScope, targetCollector, env, state)
         env.activeIncludeStack.removeAt(env.activeIncludeStack.lastIndex)
         env.definitelyIncludedFiles.add(canonicalTarget)
         env.maybeIncludedFiles.add(canonicalTarget)
@@ -530,112 +538,97 @@ class PhpWholeProgramOptimizer(
 
     private fun optimizeExprInEnv(
         expr: PhpExpression,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): PhpExpression {
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
+        val intra = state.intra
         return when (expr) {
             is PhpCallExpr -> {
-                val optCallee = optimizeExprInEnv(expr.callee, currentFile, currentNamespace, env, state)
+                val optCallee = optimizeExprInEnv(expr.callee, scope, collector, env, state)
                 val optArgs = expr.arguments.map {
-                    it.copy(value = optimizeExprInEnv(it.value, currentFile, currentNamespace, env, state))
+                    it.copy(value = optimizeExprInEnv(it.value, scope, collector, env, state))
                 }
                 val updatedCall = expr.copy(callee = optCallee, arguments = optArgs)
                 if (optCallee is PhpNameExpr && optCallee.name.removePrefix("\\").equals("define", ignoreCase = true) && !expr.isFirstClassCallable) {
-                    handleDefineCall(updatedCall, currentFile, currentNamespace, env, state)
+                    handleDefineCall(updatedCall, scope, collector, env, state)
                 }
-                intra.optimizeStatements(
-                    listOf(PhpExpressionStmt(updatedCall, expr.span)),
-                    currentFile,
-                    EMPTY_COLLECTOR,
-                    currentNamespace,
-                    inFunctionScope = false
-                ).firstOrNull()?.let { (it as? PhpExpressionStmt)?.expression } ?: updatedCall
+                intra.optimizeExpressionInScope(updatedCall, scope, collector)
             }
             is PhpBinaryExpr -> {
                 val op = expr.operator
                 if (op == "||" || op == "or" || op == "&&" || op == "and") {
-                    val left = optimizeExprInEnv(expr.left, currentFile, currentNamespace, env, state)
-                    val lv = intra.evaluateExpression(left, currentFile, currentNamespace)
+                    val left = optimizeExprInEnv(expr.left, scope, collector, env, state)
+                    val lv = intra.evaluateExpressionInScope(left, scope, collector)
                     val isOr = op == "||" || op == "or"
                     if (lv != null) {
                         if (isOr && lv.isTruthy()) {
-                            collectPrunedIncludesInExpr(expr.right, currentFile, currentNamespace, env, state)
+                            collectPrunedIncludesInExpr(expr.right, scope, collector, env, state)
                             return PhpBoolLit(true, expr.span)
                         }
                         if (!isOr && !lv.isTruthy()) {
-                            collectPrunedIncludesInExpr(expr.right, currentFile, currentNamespace, env, state)
+                            collectPrunedIncludesInExpr(expr.right, scope, collector, env, state)
                             return PhpBoolLit(false, expr.span)
                         }
-                        val right = optimizeExprInEnv(expr.right, currentFile, currentNamespace, env, state)
-                        val rv = intra.evaluateExpression(right, currentFile, currentNamespace)
+                        val right = optimizeExprInEnv(expr.right, scope, collector, env, state)
+                        val rv = intra.evaluateExpressionInScope(right, scope, collector)
                         return if (rv != null) PhpBoolLit(rv.isTruthy(), expr.span) else expr.copy(left = left, right = right)
                     }
                     val rightEnv = env.fork()
-                    val right = optimizeExprInEnv(expr.right, currentFile, currentNamespace, rightEnv, state)
+                    val right = optimizeExprInEnv(expr.right, scope, collector, rightEnv, state)
                     env.joinBranches(listOf(env.fork(), rightEnv))
                     return expr.copy(left = left, right = right)
                 }
-                val left = optimizeExprInEnv(expr.left, currentFile, currentNamespace, env, state)
-                val right = optimizeExprInEnv(expr.right, currentFile, currentNamespace, env, state)
-                intra.optimizeStatements(
-                    listOf(PhpExpressionStmt(expr.copy(left = left, right = right), expr.span)),
-                    currentFile,
-                    EMPTY_COLLECTOR,
-                    currentNamespace,
-                    inFunctionScope = false
-                ).firstOrNull()?.let { (it as? PhpExpressionStmt)?.expression } ?: expr.copy(left = left, right = right)
+                val left = optimizeExprInEnv(expr.left, scope, collector, env, state)
+                val right = optimizeExprInEnv(expr.right, scope, collector, env, state)
+                intra.optimizeExpressionInScope(expr.copy(left = left, right = right), scope, collector)
             }
             is PhpAssignExpr -> {
-                val optTarget = optimizeExprInEnv(expr.target, currentFile, currentNamespace, env, state)
-                val optValue = optimizeExprInEnv(expr.value, currentFile, currentNamespace, env, state)
+                val optTarget = optimizeExprInEnv(expr.target, scope, collector, env, state)
+                val optValue = optimizeExprInEnv(expr.value, scope, collector, env, state)
                 expr.copy(target = optTarget, value = optValue)
             }
-            is PhpIncludeExpr -> processExpressionInclude(expr, currentFile, currentNamespace, env, state)
+            is PhpIncludeExpr -> processExpressionInclude(expr, scope, collector, env, state)
+            is PhpSilenceExpr -> expr.copy(expression = optimizeExprInEnv(expr.expression, scope, collector, env, state))
+            is PhpUnaryExpr -> {
+                val optOperand = optimizeExprInEnv(expr.operand, scope, collector, env, state)
+                intra.optimizeExpressionInScope(expr.copy(operand = optOperand), scope, collector)
+            }
             is PhpTernaryExpr -> {
-                val cond = optimizeExprInEnv(expr.condition, currentFile, currentNamespace, env, state)
-                val cv = intra.evaluateExpression(cond, currentFile, currentNamespace)
+                val cond = optimizeExprInEnv(expr.condition, scope, collector, env, state)
+                val cv = intra.evaluateExpressionInScope(cond, scope, collector)
                 if (cv != null) {
                     if (cv.isTruthy()) {
-                        expr.elseExpr.let { collectPrunedIncludesInExpr(it, currentFile, currentNamespace, env, state) }
-                        expr.thenExpr?.let { optimizeExprInEnv(it, currentFile, currentNamespace, env, state) } ?: cond
+                        expr.elseExpr.let { collectPrunedIncludesInExpr(it, scope, collector, env, state) }
+                        expr.thenExpr?.let { optimizeExprInEnv(it, scope, collector, env, state) } ?: cond
                     } else {
-                        expr.thenExpr?.let { collectPrunedIncludesInExpr(it, currentFile, currentNamespace, env, state) }
-                        optimizeExprInEnv(expr.elseExpr, currentFile, currentNamespace, env, state)
+                        expr.thenExpr?.let { collectPrunedIncludesInExpr(it, scope, collector, env, state) }
+                        optimizeExprInEnv(expr.elseExpr, scope, collector, env, state)
                     }
                 } else {
                     val thenEnv = env.fork()
                     val elseEnv = env.fork()
-                    val optThen = expr.thenExpr?.let { optimizeExprInEnv(it, currentFile, currentNamespace, thenEnv, state) }
-                    val optElse = optimizeExprInEnv(expr.elseExpr, currentFile, currentNamespace, elseEnv, state)
+                    val optThen = expr.thenExpr?.let { optimizeExprInEnv(it, scope, collector, thenEnv, state) }
+                    val optElse = optimizeExprInEnv(expr.elseExpr, scope, collector, elseEnv, state)
                     env.joinBranches(listOf(thenEnv, elseEnv))
                     expr.copy(condition = cond, thenExpr = optThen, elseExpr = optElse)
                 }
             }
-            else -> {
-                intra.optimizeStatements(
-                    listOf(PhpExpressionStmt(expr, expr.span)),
-                    currentFile,
-                    EMPTY_COLLECTOR,
-                    currentNamespace,
-                    inFunctionScope = false
-                ).firstOrNull()?.let { (it as? PhpExpressionStmt)?.expression } ?: expr
-            }
+            else -> intra.optimizeExpressionInScope(expr, scope, collector)
         }
     }
 
     private fun processExpressionInclude(
         includeExpr: PhpIncludeExpr,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ): PhpExpression {
-        val optPathExpr = optimizeExprInEnv(includeExpr.expression, currentFile, currentNamespace, env, state)
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-        val pathVal = intra.evaluateExpression(optPathExpr, currentFile, currentNamespace) as? StrVal
+        val currentFile = scope.filePath
+        val optPathExpr = optimizeExprInEnv(includeExpr.expression, scope, collector, env, state)
+        val pathVal = state.intra.evaluateExpressionInScope(optPathExpr, scope, collector) as? StrVal
             ?: return handleUnresolvableImportAsExpression(includeExpr.copy(expression = optPathExpr), currentFile, env, state)
 
         val canonicalTarget = PhpFileLoader.resolveRelativePath(currentFile, pathVal.value)
@@ -662,8 +655,10 @@ class PhpWholeProgramOptimizer(
         val targetProgram = state.loadAndParse(canonicalTarget)
             ?: return handleMissingStaticImportAsExpression(includeExpr, canonicalTarget, currentFile, env, state)
 
+        val targetCollector = state.collectForProgram(canonicalTarget, targetProgram)
+        val targetScope = state.intra.newScope(canonicalTarget)
         env.activeIncludeStack.add(canonicalTarget)
-        val includedStmts = processStatements(targetProgram.statements, canonicalTarget, "", env, state)
+        val includedStmts = processStatements(targetProgram.statements, targetScope, targetCollector, env, state)
         env.activeIncludeStack.removeAt(env.activeIncludeStack.lastIndex)
         env.definitelyIncludedFiles.add(canonicalTarget)
         env.maybeIncludedFiles.add(canonicalTarget)
@@ -683,17 +678,17 @@ class PhpWholeProgramOptimizer(
 
     private fun handleDefineCall(
         call: PhpCallExpr,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ) {
         if (call.arguments.size < 2) return
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-        val nameVal = intra.evaluateExpression(call.arguments[0].value, currentFile, currentNamespace) as? StrVal
+        val intra = state.intra
+        val nameVal = intra.evaluateExpressionInScope(call.arguments[0].value, scope, collector) as? StrVal
         if (nameVal == null) {
             env.hasDynamicBoundary = true
-            state.dynamicBoundaries.add("$currentFile:${call.span.startLine} (dynamic define)")
+            state.dynamicBoundaries.add("${scope.filePath}:${call.span.startLine} (dynamic define)")
             return
         }
         val constName = PhpOptimizationContext.normalizeConstantName(nameVal.value)
@@ -701,7 +696,7 @@ class PhpWholeProgramOptimizer(
             // In PHP, redefining an already-defined constant is ignored; keep existing binding (or DynamicUnknown).
             return
         }
-        val valConst = intra.evaluateExpression(call.arguments[1].value, currentFile, currentNamespace)
+        val valConst = intra.evaluateExpressionInScope(call.arguments[1].value, scope, collector)
         env.constants[constName] = if (valConst != null) {
             PhpStaticEnv.ConstBinding.Known(valConst)
         } else {
@@ -712,18 +707,18 @@ class PhpWholeProgramOptimizer(
     private fun recordClassConstantsInEnv(
         classKey: String,
         members: List<PhpStatement>,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ) {
-        val intra = PhpIntraFileOptimizer(options.engineConfig, env)
+        val intra = state.intra
         val map = env.classConstants.getOrPut(classKey) { LinkedHashMap() }
         for (m in members) {
             if (m is PhpClassConstDecl) {
                 for (entry in m.entries) {
-                    val optVal = optimizeExprInEnv(entry.value, currentFile, currentNamespace, env, state)
-                    val cVal = intra.evaluateExpression(optVal, currentFile, currentNamespace)
+                    val optVal = optimizeExprInEnv(entry.value, scope, collector, env, state)
+                    val cVal = intra.evaluateExpressionInScope(optVal, scope, collector)
                     map[entry.name] = if (cVal != null) {
                         PhpStaticEnv.ConstBinding.Known(cVal)
                     } else {
@@ -814,37 +809,41 @@ class PhpWholeProgramOptimizer(
 
     private fun collectPrunedIncludes(
         statements: List<PhpStatement>,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ) {
         for (stmt in statements) {
             when (stmt) {
-                is PhpNamespaceStmt -> collectPrunedIncludes(stmt.statements, currentFile, stmt.name ?: "", env, state)
-                is PhpBlockStmt -> collectPrunedIncludes(stmt.statements, currentFile, currentNamespace, env, state)
+                is PhpNamespaceStmt -> {
+                    val nsScope = state.intra.newScope(scope.filePath, stmt.name ?: "", scope.inFunctionScope)
+                    collectPrunedIncludes(stmt.statements, nsScope, collector, env, state)
+                }
+                is PhpUseStmt -> state.intra.recordUseAliases(stmt, scope)
+                is PhpBlockStmt -> collectPrunedIncludes(stmt.statements, scope, collector, env, state)
                 is PhpIfStmt -> {
-                    collectPrunedIncludesInExpr(stmt.condition, currentFile, currentNamespace, env, state)
-                    collectPrunedIncludes(stmt.thenStatements, currentFile, currentNamespace, env, state)
+                    collectPrunedIncludesInExpr(stmt.condition, scope, collector, env, state)
+                    collectPrunedIncludes(stmt.thenStatements, scope, collector, env, state)
                     for (ei in stmt.elseIfs) {
-                        collectPrunedIncludesInExpr(ei.condition, currentFile, currentNamespace, env, state)
-                        collectPrunedIncludes(ei.statements, currentFile, currentNamespace, env, state)
+                        collectPrunedIncludesInExpr(ei.condition, scope, collector, env, state)
+                        collectPrunedIncludes(ei.statements, scope, collector, env, state)
                     }
-                    stmt.elseStatements?.let { collectPrunedIncludes(it, currentFile, currentNamespace, env, state) }
+                    stmt.elseStatements?.let { collectPrunedIncludes(it, scope, collector, env, state) }
                 }
-                is PhpWhileStmt -> collectPrunedIncludes(stmt.body, currentFile, currentNamespace, env, state)
-                is PhpDoWhileStmt -> collectPrunedIncludes(stmt.body, currentFile, currentNamespace, env, state)
-                is PhpForStmt -> collectPrunedIncludes(stmt.body, currentFile, currentNamespace, env, state)
-                is PhpForeachStmt -> collectPrunedIncludes(stmt.body, currentFile, currentNamespace, env, state)
-                is PhpSwitchStmt -> for (c in stmt.cases) collectPrunedIncludes(c.statements, currentFile, currentNamespace, env, state)
+                is PhpWhileStmt -> collectPrunedIncludes(stmt.body, scope, collector, env, state)
+                is PhpDoWhileStmt -> collectPrunedIncludes(stmt.body, scope, collector, env, state)
+                is PhpForStmt -> collectPrunedIncludes(stmt.body, scope, collector, env, state)
+                is PhpForeachStmt -> collectPrunedIncludes(stmt.body, scope, collector, env, state)
+                is PhpSwitchStmt -> for (c in stmt.cases) collectPrunedIncludes(c.statements, scope, collector, env, state)
                 is PhpTryStmt -> {
-                    collectPrunedIncludes(stmt.tryStatements, currentFile, currentNamespace, env, state)
-                    for (c in stmt.catches) collectPrunedIncludes(c.body, currentFile, currentNamespace, env, state)
-                    stmt.finallyStatements?.let { collectPrunedIncludes(it, currentFile, currentNamespace, env, state) }
+                    collectPrunedIncludes(stmt.tryStatements, scope, collector, env, state)
+                    for (c in stmt.catches) collectPrunedIncludes(c.body, scope, collector, env, state)
+                    stmt.finallyStatements?.let { collectPrunedIncludes(it, scope, collector, env, state) }
                 }
-                is PhpExpressionStmt -> collectPrunedIncludesInExpr(stmt.expression, currentFile, currentNamespace, env, state)
-                is PhpReturnStmt -> stmt.expression?.let { collectPrunedIncludesInExpr(it, currentFile, currentNamespace, env, state) }
-                is PhpEchoStmt -> for (e in stmt.expressions) collectPrunedIncludesInExpr(e, currentFile, currentNamespace, env, state)
+                is PhpExpressionStmt -> collectPrunedIncludesInExpr(stmt.expression, scope, collector, env, state)
+                is PhpReturnStmt -> stmt.expression?.let { collectPrunedIncludesInExpr(it, scope, collector, env, state) }
+                is PhpEchoStmt -> for (e in stmt.expressions) collectPrunedIncludesInExpr(e, scope, collector, env, state)
                 else -> Unit
             }
         }
@@ -852,35 +851,31 @@ class PhpWholeProgramOptimizer(
 
     private fun collectPrunedIncludesInExpr(
         expr: PhpExpression,
-        currentFile: String,
-        currentNamespace: String,
+        scope: PhpIntraFileOptimizer.Scope,
+        collector: PhpDeclaredSymbolCollector,
         env: PhpStaticEnv,
         state: OptimizerState
     ) {
         when (expr) {
             is PhpIncludeExpr -> {
-                val intra = PhpIntraFileOptimizer(options.engineConfig, env)
-                val optPath = intra.optimizeStatements(
-                    listOf(PhpExpressionStmt(expr.expression, expr.span)),
-                    currentFile,
-                    EMPTY_COLLECTOR,
-                    currentNamespace,
-                    inFunctionScope = false
-                ).firstOrNull()?.let { (it as? PhpExpressionStmt)?.expression } ?: expr.expression
-                val pathVal = intra.evaluateExpression(optPath, currentFile, currentNamespace) as? StrVal
+                val intra = state.intra
+                val optPath = intra.optimizeExpressionInScope(expr.expression, scope, collector)
+                val pathVal = intra.evaluateExpressionInScope(optPath, scope, collector) as? StrVal
                 if (pathVal != null) {
-                    state.prunedFiles.add(PhpFileLoader.resolveRelativePath(currentFile, pathVal.value))
+                    state.prunedFiles.add(PhpFileLoader.resolveRelativePath(scope.filePath, pathVal.value))
                 }
             }
-            is PhpAssignExpr -> collectPrunedIncludesInExpr(expr.value, currentFile, currentNamespace, env, state)
+            is PhpAssignExpr -> collectPrunedIncludesInExpr(expr.value, scope, collector, env, state)
+            is PhpSilenceExpr -> collectPrunedIncludesInExpr(expr.expression, scope, collector, env, state)
+            is PhpUnaryExpr -> collectPrunedIncludesInExpr(expr.operand, scope, collector, env, state)
             is PhpBinaryExpr -> {
-                collectPrunedIncludesInExpr(expr.left, currentFile, currentNamespace, env, state)
-                collectPrunedIncludesInExpr(expr.right, currentFile, currentNamespace, env, state)
+                collectPrunedIncludesInExpr(expr.left, scope, collector, env, state)
+                collectPrunedIncludesInExpr(expr.right, scope, collector, env, state)
             }
             is PhpTernaryExpr -> {
-                collectPrunedIncludesInExpr(expr.condition, currentFile, currentNamespace, env, state)
-                expr.thenExpr?.let { collectPrunedIncludesInExpr(it, currentFile, currentNamespace, env, state) }
-                collectPrunedIncludesInExpr(expr.elseExpr, currentFile, currentNamespace, env, state)
+                collectPrunedIncludesInExpr(expr.condition, scope, collector, env, state)
+                expr.thenExpr?.let { collectPrunedIncludesInExpr(it, scope, collector, env, state) }
+                collectPrunedIncludesInExpr(expr.elseExpr, scope, collector, env, state)
             }
             else -> Unit
         }
@@ -945,6 +940,7 @@ class PhpWholeProgramOptimizer(
                 scanConstRefsInExpr(e.right, refs)
             }
             is PhpUnaryExpr -> scanConstRefsInExpr(e.operand, refs)
+            is PhpSilenceExpr -> scanConstRefsInExpr(e.expression, refs)
             is PhpCastExpr -> scanConstRefsInExpr(e.expression, refs)
             is PhpAssignExpr -> {
                 scanConstRefsInExpr(e.target, refs)
@@ -1366,6 +1362,7 @@ class PhpWholeProgramOptimizer(
                 collectExprSymbolRefs(expr.right, ns, out)
             }
             is PhpUnaryExpr -> collectExprSymbolRefs(expr.operand, ns, out)
+            is PhpSilenceExpr -> collectExprSymbolRefs(expr.expression, ns, out)
             is PhpCastExpr -> collectExprSymbolRefs(expr.expression, ns, out)
             is PhpAssignExpr -> {
                 collectExprSymbolRefs(expr.target, ns, out)
@@ -1416,9 +1413,5 @@ class PhpWholeProgramOptimizer(
         if (normNs.isNotEmpty() && !clean.contains("$$")) {
             out.add("$normNs$$$clean")
         }
-    }
-
-    companion object {
-        private val EMPTY_COLLECTOR = PhpDeclaredSymbolCollector(emptySet(), emptySet(), emptySet())
     }
 }

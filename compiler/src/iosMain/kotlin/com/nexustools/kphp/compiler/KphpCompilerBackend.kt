@@ -2,6 +2,7 @@ package com.nexustools.kphp.compiler
 
 import com.nexustools.jitdynamo.interpreter.DynamoInterpreter
 import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
@@ -29,24 +30,24 @@ internal actual object KphpCompilerBackend {
         classLoaderHandle: KphpClassLoaderHandle?,
         moduleKey: String?
     ): DynamoCompiledModule {
+        if (classLoaderHandle != null) {
+            val effectiveKey = moduleKey ?: "${module.packageName}.${module.name}"
+            return classLoaderHandle.compileModule(module, hooks, effectiveKey)
+        }
+
         val level = optimizationBundle?.level ?: options.optimizationLevel
         val registry = optimizationBundle?.intrinsicRegistry ?: DynamoPureIntrinsicRegistry.DEFAULT
         val passes = optimizationBundle?.irPasses ?: emptyList()
-        val optimizedModule = DynamoOptimizationPipeline(
-            level = level,
-            intrinsicRegistry = registry,
-            customPasses = passes
-        ).optimizeModule(module)
-
-        if (classLoaderHandle != null) {
-            val effectiveKey = moduleKey ?: "${optimizedModule.packageName}.${optimizedModule.name}"
-            return classLoaderHandle.compileModule(optimizedModule, hooks, effectiveKey)
-        }
 
         val targetTier = options.tier ?: defaultTier()
         if (targetTier != DynamoExecutionTier.INTERPRETER && !options.allowInterpreterFallback) {
             throw UnsupportedOperationException("Execution tier $targetTier is not available on iOS target")
         }
+        val optimizedModule = DynamoOptimizationPipeline(
+            level = level,
+            intrinsicRegistry = registry,
+            customPasses = passes
+        ).optimizeModule(module)
         val policy = DynamoTieringPolicy(
             invocationThreshold = 1,
             loopBackEdgeThreshold = 1,
@@ -56,7 +57,7 @@ internal actual object KphpCompilerBackend {
         return DynamoInterpreter(
             hooks = hooks,
             tieringPolicy = policy,
-            optimizationLevel = level
+            optimizationLevel = DynamoOptimizationLevel.O0
         ).compileModule(optimizedModule)
     }
 
@@ -98,15 +99,18 @@ internal actual object KphpCompilerBackend {
 
     private fun writeTextSources(outputPath: String, sources: Map<String, String>) {
         if (outputPath.isBlank()) return
+        require('\u0000' !in outputPath) { "Invalid output path containing NUL byte" }
         KNodeFs.mkdirSync(outputPath, KNodeFsMkdirOptions(recursive = true))
+        val baseNorm = KNodePath.resolve(outputPath).replace('\\', '/').trimEnd('/')
         for ((relPath, content) in sources) {
+            require('\u0000' !in relPath) { "Invalid relative source path containing NUL byte" }
             val fullPath = KNodePath.join(outputPath, relPath)
+            val resolvedNorm = KNodePath.resolve(fullPath).replace('\\', '/')
+            require(resolvedNorm == baseNorm || resolvedNorm.startsWith("$baseNorm/")) {
+                "Path traversal detected outside output root: $relPath"
+            }
             KNodeFs.mkdirSync(KNodePath.dirname(fullPath), KNodeFsMkdirOptions(recursive = true))
             KNodeFs.writeTextFileSync(fullPath, content)
         }
     }
-
-    actual fun readCompiledObjectField(target: Any, name: String): Pair<Boolean, Any?> = false to null
-
-    actual fun writeCompiledObjectField(target: Any, name: String, value: Any?): Boolean = false
 }

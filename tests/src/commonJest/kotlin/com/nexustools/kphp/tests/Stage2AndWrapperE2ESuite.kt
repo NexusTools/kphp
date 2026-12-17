@@ -157,44 +157,60 @@ val stage2AndWrapperE2ESuite: JestSuiteNode = jestSuite("Stage2AndWrapperE2ESuit
 
         it("switches execution tiers live on DynamoClassController and supports hotReload") {
             val engine = PhpEngine()
-            val compiler = KphpCompiler(
-                engine = engine,
-                options = KphpCompilerOptions(
-                    tier = DynamoExecutionTier.INTERPRETER,
-                    allowInterpreterFallback = false
-                )
-            )
-            val compiled = compiler.compileSource(servicePhp, filePath = "/app/BillingService.php")
             try {
-                val controller = compiler.createClassController(compiled, DynamoExecutionTier.INTERPRETER)
-                expect(controller.currentTier).toBe(DynamoExecutionTier.INTERPRETER)
-
-                val targetTier = KphpCompiler.defaultTier()
-                val switched = controller.switchTier(targetTier)
-                expect(switched.tier).toBe(targetTier)
-                expect(controller.currentTier).toBe(targetTier)
-
-                val ctx1 = engine.createContext()
-                compiled.hooks!!.context = ctx1
-                compiled.hooks!!.compiledModule = switched
-                switched.executeTopLevelInit()
-                expect(ctx1.outputText).toBe("total=115")
-
-                val updatedPhp = servicePhp.replace("new BillingService(15)", "new BillingService(25)")
-                val updatedCompiled = compiler.compileSource(updatedPhp, filePath = "/app/BillingService.php")
+                val compiler = KphpCompiler(
+                    engine = engine,
+                    options = KphpCompilerOptions(
+                        tier = DynamoExecutionTier.INTERPRETER,
+                        allowInterpreterFallback = false
+                    )
+                )
+                val compiled = compiler.compileSource(servicePhp, filePath = "/app/BillingService.php")
                 try {
-                    val reloaded = controller.hotReload(updatedCompiled.module)
-                    expect(controller.reloadVersion).toBe(1L)
-                    val ctx2 = engine.createContext()
-                    compiled.hooks!!.context = ctx2
-                    compiled.hooks!!.compiledModule = reloaded
-                    reloaded.executeTopLevelInit()
-                    expect(ctx2.outputText).toBe("total=125")
+                    val controller = compiler.createClassController(compiled, DynamoExecutionTier.INTERPRETER)
+                    try {
+                        expect(controller.currentTier).toBe(DynamoExecutionTier.INTERPRETER)
+
+                        val targetTier = KphpCompiler.defaultTier()
+                        val switched = controller.switchTier(targetTier)
+                        expect(switched.tier).toBe(targetTier)
+                        expect(controller.currentTier).toBe(targetTier)
+
+                        val ctx1 = engine.createContext()
+                        try {
+                            compiled.hooks!!.context = ctx1
+                            compiled.hooks!!.compiledModule = switched
+                            switched.executeTopLevelInit()
+                            expect(ctx1.outputText).toBe("total=115")
+                        } finally {
+                            ctx1.close()
+                        }
+
+                        val updatedPhp = servicePhp.replace("new BillingService(15)", "new BillingService(25)")
+                        val updatedCompiled = compiler.compileSource(updatedPhp, filePath = "/app/BillingService.php")
+                        try {
+                            val reloaded = controller.hotReload(updatedCompiled.module)
+                            expect(controller.reloadVersion).toBe(1L)
+                            val ctx2 = engine.createContext()
+                            try {
+                                compiled.hooks!!.context = ctx2
+                                compiled.hooks!!.compiledModule = reloaded
+                                reloaded.executeTopLevelInit()
+                                expect(ctx2.outputText).toBe("total=125")
+                            } finally {
+                                ctx2.close()
+                            }
+                        } finally {
+                            updatedCompiled.close()
+                        }
+                    } finally {
+                        controller.close()
+                    }
                 } finally {
-                    updatedCompiled.close()
+                    compiled.close()
                 }
             } finally {
-                compiled.close()
+                engine.close()
             }
         }
     }

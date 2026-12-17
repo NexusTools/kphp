@@ -185,7 +185,15 @@ object PcreCompiler {
                 '[' -> parseCharClass()
                 '(' -> parseGroup()
                 '\\' -> parseEscapeOutsideClass()
-                '*', '+', '?', '{' -> throw PcreCompileException("Nothing to repeat at $pos")
+                '*', '+', '?' -> throw PcreCompileException("Nothing to repeat at $pos")
+                '{' -> {
+                    val saved = pos
+                    if (tryParseBraceQuantifier() != null) {
+                        throw PcreCompileException("Nothing to repeat at $saved")
+                    }
+                    pos = saved
+                    PcreNode.Literal(readCodePoint())
+                }
                 else -> PcreNode.Literal(readCodePoint())
             }
         }

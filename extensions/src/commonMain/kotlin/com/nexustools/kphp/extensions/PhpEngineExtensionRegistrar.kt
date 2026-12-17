@@ -7,6 +7,7 @@ import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpDefaultOptimizationRegistrar
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
+import com.nexustools.kphp.abi.KphpLoadedExtension
 import com.nexustools.kphp.abi.KphpLowercaseContractValidator
 import com.nexustools.kphp.optimizer.PhpAstOptFun
 import com.nexustools.kphp.runtime.PhpContext
@@ -28,6 +29,7 @@ class PhpEngineExtensionRegistrar(
     private val iniDefaultsMap: LinkedHashMap<String, String> = LinkedHashMap()
     private val optimizationDescriptorsList: MutableList<DynamoPrecompiledArtifactDescriptor> = mutableListOf()
     private val shutdownHooksList: MutableList<() -> Unit> = mutableListOf()
+    private var shutdownScopeRegistered: Boolean = false
     private var lastErr: String? = null
 
     override val optimizationRegistrar: KphpDefaultOptimizationRegistrar = KphpDefaultOptimizationRegistrar()
@@ -100,6 +102,9 @@ class PhpEngineExtensionRegistrar(
                 override val lastError: String?
                     get() = this@PhpEngineExtensionRegistrar.lastErr
 
+                override val runtimeContextHandle: Any?
+                    get() = ctx
+
                 override fun log(level: Int, message: String) {
                     val phpLevel = when (level) {
                         0, 1 -> PhpError.E_NOTICE
@@ -147,6 +152,7 @@ class PhpEngineExtensionRegistrar(
             PhpIdentifiers.normalizeRegistryName(key)
         }
         iniDefaultsMap[canonicalKey] = value
+        engine.registerIniDefault(canonicalKey, value)
         engine.internalVars["ini_default:$canonicalKey"] = value
     }
 
@@ -162,6 +168,16 @@ class PhpEngineExtensionRegistrar(
 
     override fun registerShutdownHook(hook: () -> Unit) {
         shutdownHooksList.add(hook)
+        if (!shutdownScopeRegistered) {
+            shutdownScopeRegistered = true
+            engine.registerEngineScope("kphp_extension_registrar:${hashCode()}", AutoCloseable {
+                runShutdownHooks()
+            })
+        }
+    }
+
+    fun registerLoadedExtension(loaded: KphpLoadedExtension) {
+        engine.registerEngineScope("kphp_ext:${loaded.descriptor.name.lowercase()}", loaded)
     }
 
     fun runShutdownHooks() {
@@ -178,49 +194,13 @@ class PhpEngineExtensionRegistrar(
         is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(value.value)
         is PhpValue.PhpString -> {
             val bytes = value.asBytes()
-            if (isValidUtf8(bytes)) KphpAbiValue.Str(value.asUtf8String()) else KphpAbiValue.Bytes(bytes)
+            if (bytes.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(bytes)) {
+                KphpAbiValue.Bytes(bytes)
+            } else {
+                KphpAbiValue.Str(value.asUtf8String())
+            }
         }
         else -> KphpAbiValue.Str(value.toPhpString(ctx))
-    }
-
-    private fun isValidUtf8(bytes: ByteArray): Boolean {
-        var i = 0
-        val n = bytes.size
-        while (i < n) {
-            val b0 = bytes[i].toInt() and 0xFF
-            if (b0 < 0x80) {
-                i++
-                continue
-            }
-            val expectedBytes: Int
-            var codePoint: Int
-            when {
-                (b0 and 0xE0) == 0xC0 -> {
-                    expectedBytes = 2
-                    codePoint = b0 and 0x1F
-                    if (codePoint < 2) return false // overlong
-                }
-                (b0 and 0xF0) == 0xE0 -> {
-                    expectedBytes = 3
-                    codePoint = b0 and 0x0F
-                }
-                (b0 and 0xF8) == 0xF0 -> {
-                    expectedBytes = 4
-                    codePoint = b0 and 0x07
-                }
-                else -> return false
-            }
-            if (i + expectedBytes > n) return false
-            for (j in 1 until expectedBytes) {
-                val bx = bytes[i + j].toInt() and 0xFF
-                if ((bx and 0xC0) != 0x80) return false
-                codePoint = (codePoint shl 6) or (bx and 0x3F)
-            }
-            if (expectedBytes == 3 && (codePoint < 0x800 || codePoint in 0xD800..0xDFFF)) return false
-            if (expectedBytes == 4 && (codePoint < 0x10000 || codePoint > 0x10FFFF)) return false
-            i += expectedBytes
-        }
-        return true
     }
 
     private fun fromAbiValue(value: KphpAbiValue): PhpValue = when (value) {

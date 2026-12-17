@@ -1,5 +1,6 @@
 package com.nexustools.kphp.abi
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.abi.cinterop.KPHP_CVAL_BOOL
 import com.nexustools.kphp.abi.cinterop.KPHP_CVAL_FLOAT
 import com.nexustools.kphp.abi.cinterop.KPHP_CVAL_INT
@@ -34,6 +35,7 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.useContents
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.experimental.ExperimentalNativeApi
 
 @OptIn(ExperimentalNativeApi::class)
@@ -53,21 +55,31 @@ private class NativeRegisteredFunctionBox(
 )
 
 @OptIn(ExperimentalForeignApi::class)
+private fun readCStringBytes(ptr: CPointer<ByteVar>): ByteArray {
+    var len = 0
+    while (ptr[len] != 0.toByte()) len++
+    if (len == 0) return ByteArray(0)
+    return ByteArray(len) { idx -> ptr[idx] }
+}
+
+@OptIn(ExperimentalForeignApi::class)
 private fun cStringToKotlin(ptr: CPointer<ByteVar>?, len: Int): String {
-    if (ptr == null) return ""
+    if (ptr == null || len == 0) return ""
     if (len < 0) return ptr.toKString()
-    if (len == 0) return ""
     val bytes = ByteArray(len) { idx -> ptr[idx] }
     return bytes.decodeToString()
 }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun cBytesToAbiValue(ptr: CPointer<ByteVar>?, len: Int): KphpAbiValue {
-    if (ptr == null) return KphpAbiValue.Str("")
-    if (len < 0) return KphpAbiValue.Str(ptr.toKString())
-    if (len == 0) return KphpAbiValue.Str("")
-    val bytes = ByteArray(len) { idx -> ptr[idx] }
-    return if (bytes.any { it == 0.toByte() }) {
+    if (ptr == null || len == 0) return KphpAbiValue.Str("")
+    val bytes = if (len < 0) {
+        readCStringBytes(ptr)
+    } else {
+        ByteArray(len) { idx -> ptr[idx] }
+    }
+    if (bytes.isEmpty()) return KphpAbiValue.Str("")
+    return if (bytes.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(bytes)) {
         KphpAbiValue.Bytes(bytes)
     } else {
         KphpAbiValue.Str(bytes.decodeToString())
@@ -299,39 +311,85 @@ private fun hostAllocReturnString(
     valuePtr: CPointer<ByteVar>?,
     len: Int
 ): CValue<KphpCValue> {
-    val actualLen = if (valuePtr == null) 0 else if (len >= 0) len else valuePtr.toKString().encodeToByteArray().size
     val ctx = hostContextPtr?.asStableRef<NativeCallAllocationContext>()?.get()
-    if (ctx == null || valuePtr == null) {
+        ?: return cValue {
+            tag = KPHP_CVAL_NULL.toInt()
+            bool_val = 0
+            int_val = 0L
+            float_val = 0.0
+            str_val = null
+            str_len = 0
+        }
+    if (valuePtr == null) {
+        val emptyBuf = ctx.arena.allocArray<ByteVar>(1)
+        emptyBuf[0] = 0
         return cValue {
             tag = KPHP_CVAL_STRING.toInt()
             bool_val = 0
             int_val = 0L
             float_val = 0.0
-            str_val = valuePtr
-            str_len = actualLen
+            str_val = emptyBuf
+            str_len = 0
         }
     }
-    val buf = ctx.arena.allocArray<ByteVar>(actualLen + 1)
-    if (len >= 0) {
-        for (i in 0 until actualLen) buf[i] = valuePtr[i]
+    val bytes = if (len >= 0) {
+        ByteArray(len) { idx -> valuePtr[idx] }
     } else {
-        val bytes = valuePtr.toKString().encodeToByteArray()
-        for (i in bytes.indices) buf[i] = bytes[i]
+        readCStringBytes(valuePtr)
     }
-    buf[actualLen] = 0
+    val buf = ctx.arena.allocArray<ByteVar>(bytes.size + 1)
+    for (i in bytes.indices) buf[i] = bytes[i]
+    buf[bytes.size] = 0
     return cValue {
         tag = KPHP_CVAL_STRING.toInt()
         bool_val = 0
         int_val = 0L
         float_val = 0.0
         str_val = buf
-        str_len = actualLen
+        str_len = bytes.size
+    }
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private class CopiedHostAbiTable(
+    val abiVersion: Int,
+    val hostRegistrar: COpaquePointer?,
+    val registerConstantNull: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?) -> Int>>?,
+    val registerConstantBool: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> Int>>?,
+    val registerConstantInt: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Long) -> Int>>?,
+    val registerConstantFloat: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Double) -> Int>>?,
+    val registerConstantString: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, CPointer<ByteVar>?, Int) -> Int>>?,
+    val registerFunction: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, KphpCNativeFn?, COpaquePointer?) -> Int>>?,
+    val registerIniDefault: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, CPointer<ByteVar>?) -> Int>>?,
+    val logMessage: CPointer<CFunction<(COpaquePointer?, Int, CPointer<ByteVar>?) -> Unit>>?,
+    val setLastError: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?) -> Unit>>?,
+    val allocReturnString: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> CValue<KphpCValue>>>?,
+    val registerFunctionWithEffects: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, KphpCNativeFn?, COpaquePointer?, Int) -> Int>>?,
+    val registerOptimizationDescriptor: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, CPointer<ByteVar>?, CPointer<ByteVar>?, Int) -> Int>>?
+) {
+    companion object {
+        fun from(table: KphpHostAbiTable): CopiedHostAbiTable = CopiedHostAbiTable(
+            abiVersion = table.abi_version,
+            hostRegistrar = table.host_registrar,
+            registerConstantNull = table.register_constant_null,
+            registerConstantBool = table.register_constant_bool,
+            registerConstantInt = table.register_constant_int,
+            registerConstantFloat = table.register_constant_float,
+            registerConstantString = table.register_constant_string,
+            registerFunction = table.register_function,
+            registerIniDefault = table.register_ini_default,
+            logMessage = table.log_message,
+            setLastError = table.set_last_error,
+            allocReturnString = table.alloc_return_string,
+            registerFunctionWithEffects = table.register_function_with_effects,
+            registerOptimizationDescriptor = table.register_optimization_descriptor
+        )
     }
 }
 
 @OptIn(ExperimentalForeignApi::class)
 private class HostTableBackedRegistrar(
-    private val abiTable: KphpHostAbiTable
+    private val abiTable: CopiedHostAbiTable
 ) : KphpExtensionRegistrar {
     private val descriptors = LinkedHashMap<String, KphpExtensionDescriptor>()
     private val shutdownHooks = mutableListOf<() -> Unit>()
@@ -349,23 +407,23 @@ private class HostTableBackedRegistrar(
     }
 
     override fun registerConstantNull(name: String) {
-        val fn = abiTable.register_constant_null ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, name.cstr.ptr) }
+        val fn = abiTable.registerConstantNull ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, name.cstr.ptr) }
     }
 
     override fun registerConstantBool(name: String, value: Boolean) {
-        val fn = abiTable.register_constant_bool ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, name.cstr.ptr, if (value) 1 else 0) }
+        val fn = abiTable.registerConstantBool ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, name.cstr.ptr, if (value) 1 else 0) }
     }
 
     override fun registerConstantInt(name: String, value: Long) {
-        val fn = abiTable.register_constant_int ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, name.cstr.ptr, value) }
+        val fn = abiTable.registerConstantInt ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, name.cstr.ptr, value) }
     }
 
     override fun registerConstantFloat(name: String, value: Double) {
-        val fn = abiTable.register_constant_float ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, name.cstr.ptr, value) }
+        val fn = abiTable.registerConstantFloat ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, name.cstr.ptr, value) }
     }
 
     override fun registerConstantString(name: String, value: String) {
@@ -374,12 +432,12 @@ private class HostTableBackedRegistrar(
     }
 
     override fun registerConstantBytes(name: String, value: ByteArray) {
-        val fn = abiTable.register_constant_string ?: return
+        val fn = abiTable.registerConstantString ?: return
         memScoped {
             val buf = allocArray<ByteVar>(value.size + 1)
             for (i in value.indices) buf[i] = value[i]
             buf[value.size] = 0
-            fn.invoke(abiTable.host_registrar, name.cstr.ptr, buf, value.size)
+            fn.invoke(abiTable.hostRegistrar, name.cstr.ptr, buf, value.size)
         }
     }
 
@@ -397,20 +455,20 @@ private class HostTableBackedRegistrar(
         astOptimizer: com.nexustools.kphp.optimizer.PhpAstOptFun?,
         handler: (KphpAbiCallContext, List<KphpAbiValue>) -> KphpAbiValue
     ) {
-        val v2Fn = if (abiTable.abi_version >= KphpExtensionAbiVersion.ABI_VERSION) {
-            abiTable.register_function_with_effects
+        val v2Fn = if (abiTable.abiVersion >= KphpExtensionAbiVersion.ABI_VERSION) {
+            abiTable.registerFunctionWithEffects
         } else {
             null
         }
-        val v1Fn = abiTable.register_function
+        val v1Fn = abiTable.registerFunction
         if (v2Fn == null && v1Fn == null) return
         val handlerBox = StableRef.create(FunctionInvocationEnvelope(abiTable, handler))
         val cTrampoline: KphpCNativeFn = staticCFunction(::invokeKotlinFunctionFromC)
         memScoped {
             if (v2Fn != null) {
-                v2Fn.invoke(abiTable.host_registrar, name.cstr.ptr, cTrampoline, handlerBox.asCPointer(), effectFlags)
+                v2Fn.invoke(abiTable.hostRegistrar, name.cstr.ptr, cTrampoline, handlerBox.asCPointer(), effectFlags)
             } else {
-                v1Fn!!.invoke(abiTable.host_registrar, name.cstr.ptr, cTrampoline, handlerBox.asCPointer())
+                v1Fn!!.invoke(abiTable.hostRegistrar, name.cstr.ptr, cTrampoline, handlerBox.asCPointer())
             }
         }
         shutdownHooks.add { handlerBox.dispose() }
@@ -421,30 +479,30 @@ private class HostTableBackedRegistrar(
         key: String,
         payload: ByteArray
     ) {
-        if (abiTable.abi_version < KphpExtensionAbiVersion.ABI_VERSION) return
-        val fn = abiTable.register_optimization_descriptor ?: return
+        if (abiTable.abiVersion < KphpExtensionAbiVersion.ABI_VERSION) return
+        val fn = abiTable.registerOptimizationDescriptor ?: return
         memScoped {
             val buf = allocArray<ByteVar>(payload.size + 1)
             for (i in payload.indices) buf[i] = payload[i]
             buf[payload.size] = 0
-            fn.invoke(abiTable.host_registrar, kindTag.cstr.ptr, key.cstr.ptr, buf, payload.size)
+            fn.invoke(abiTable.hostRegistrar, kindTag.cstr.ptr, key.cstr.ptr, buf, payload.size)
         }
     }
 
     override fun registerIniDefault(key: String, value: String) {
-        val fn = abiTable.register_ini_default ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, key.cstr.ptr, value.cstr.ptr) }
+        val fn = abiTable.registerIniDefault ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, key.cstr.ptr, value.cstr.ptr) }
     }
 
     override fun logMessage(level: Int, message: String) {
-        val fn = abiTable.log_message ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, level, message.cstr.ptr) }
+        val fn = abiTable.logMessage ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, level, message.cstr.ptr) }
     }
 
     override fun setLastError(message: String) {
         lastErr = message
-        val fn = abiTable.set_last_error ?: return
-        memScoped { fn.invoke(abiTable.host_registrar, message.cstr.ptr) }
+        val fn = abiTable.setLastError ?: return
+        memScoped { fn.invoke(abiTable.hostRegistrar, message.cstr.ptr) }
     }
 
     override fun registerShutdownHook(hook: () -> Unit) {
@@ -461,7 +519,7 @@ private class HostTableBackedRegistrar(
 
 @OptIn(ExperimentalForeignApi::class)
 private class FunctionInvocationEnvelope(
-    val abiTable: KphpHostAbiTable,
+    val abiTable: CopiedHostAbiTable,
     val handler: (KphpAbiCallContext, List<KphpAbiValue>) -> KphpAbiValue
 )
 
@@ -503,14 +561,14 @@ private fun invokeKotlinFunctionFromC(
             get() = localLastError
 
         override fun log(level: Int, message: String) {
-            val logFn = envelope.abiTable.log_message ?: return
-            memScoped { logFn.invoke(envelope.abiTable.host_registrar, level, message.cstr.ptr) }
+            val logFn = envelope.abiTable.logMessage ?: return
+            memScoped { logFn.invoke(envelope.abiTable.hostRegistrar, level, message.cstr.ptr) }
         }
 
         override fun setLastError(message: String) {
             localLastError = message
-            val errFn = envelope.abiTable.set_last_error ?: return
-            memScoped { errFn.invoke(envelope.abiTable.host_registrar, message.cstr.ptr) }
+            val errFn = envelope.abiTable.setLastError ?: return
+            memScoped { errFn.invoke(envelope.abiTable.hostRegistrar, message.cstr.ptr) }
         }
     }
     val result = envelope.handler(abiCallCtx, args)
@@ -549,8 +607,8 @@ private fun invokeKotlinFunctionFromC(
         }
         is KphpAbiValue.Str -> {
             val bytes = result.value.encodeToByteArray()
-            val allocFn = envelope.abiTable.alloc_return_string
-            if (allocFn != null) {
+            val allocFn = envelope.abiTable.allocReturnString
+            if (allocFn != null && hostContext != null) {
                 memScoped {
                     val tmp = allocArray<ByteVar>(bytes.size + 1)
                     for (i in bytes.indices) tmp[i] = bytes[i]
@@ -559,7 +617,7 @@ private fun invokeKotlinFunctionFromC(
                 }
             } else {
                 cValue {
-                    tag = KPHP_CVAL_STRING.toInt()
+                    tag = KPHP_CVAL_NULL.toInt()
                     bool_val = 0
                     int_val = 0L
                     float_val = 0.0
@@ -570,8 +628,8 @@ private fun invokeKotlinFunctionFromC(
         }
         is KphpAbiValue.Bytes -> {
             val bytes = result.value
-            val allocFn = envelope.abiTable.alloc_return_string
-            if (allocFn != null) {
+            val allocFn = envelope.abiTable.allocReturnString
+            if (allocFn != null && hostContext != null) {
                 memScoped {
                     val tmp = allocArray<ByteVar>(bytes.size + 1)
                     for (i in bytes.indices) tmp[i] = bytes[i]
@@ -580,7 +638,7 @@ private fun invokeKotlinFunctionFromC(
                 }
             } else {
                 cValue {
-                    tag = KPHP_CVAL_STRING.toInt()
+                    tag = KPHP_CVAL_NULL.toInt()
                     bool_val = 0
                     int_val = 0L
                     float_val = 0.0
@@ -597,6 +655,7 @@ private fun invokeKotlinFunctionFromC(
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object KphpNativeHostAbiBridge {
+    private val registrarLock = KNodePlatformLock()
     private val exportedProviderRegistrars = LinkedHashMap<String, HostTableBackedRegistrar>()
 
     actual fun isNativeHostAbiSupported(): Boolean = true
@@ -673,32 +732,38 @@ actual object KphpNativeHostAbiBridge {
 
     fun initProviderWithHostTable(abiPtr: COpaquePointer?, provider: KphpExtensionProvider): Int {
         if (abiPtr == null) return -1
-        val table = abiPtr.reinterpret<KphpHostAbiTable>().pointed
-        if (!KphpExtensionAbiVersion.isCompatible(table.abi_version)) {
-            val errFn = table.set_last_error
+        val copiedTable = CopiedHostAbiTable.from(abiPtr.reinterpret<KphpHostAbiTable>().pointed)
+        if (!KphpExtensionAbiVersion.isCompatible(copiedTable.abiVersion)) {
+            val errFn = copiedTable.setLastError
             if (errFn != null) {
                 memScoped {
                     errFn.invoke(
-                        table.host_registrar,
-                        "ABI mismatch: expected ${KPHP_EXTENSION_ABI_VERSION}, got ${table.abi_version}".cstr.ptr
+                        copiedTable.hostRegistrar,
+                        "ABI mismatch: expected ${KPHP_EXTENSION_ABI_VERSION}, got ${copiedTable.abiVersion}".cstr.ptr
                     )
                 }
             }
             return -2
         }
-        val hostRegistrar = HostTableBackedRegistrar(table)
+        val hostRegistrar = HostTableBackedRegistrar(copiedTable)
         val key = provider.descriptor.name.lowercase()
-        exportedProviderRegistrars[key] = hostRegistrar
+        registrarLock.withLock {
+            exportedProviderRegistrars[key] = hostRegistrar
+        }
         return try {
             provider.register(hostRegistrar)
             0
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error) throw t
             hostRegistrar.setLastError(t.message ?: "Extension registration failed")
             -3
         }
     }
 
     fun shutdownProvider(name: String) {
-        exportedProviderRegistrars.remove(name.lowercase())?.runShutdownHooks()
+        val removed = registrarLock.withLock {
+            exportedProviderRegistrars.remove(name.lowercase())
+        }
+        removed?.runShutdownHooks()
     }
 }

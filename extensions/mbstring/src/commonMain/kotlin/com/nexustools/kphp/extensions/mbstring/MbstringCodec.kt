@@ -155,29 +155,33 @@ object MbstringCodec {
     fun strcut(bytes: ByteArray, start: Int, length: Int?, encoding: String?): ByteArray {
         val enc = normalizeEncoding(encoding)
         if (bytes.isEmpty()) return ByteArray(0)
-        val s = if (start < 0) (bytes.size + start).coerceAtLeast(0) else start.coerceAtMost(bytes.size)
-        val e = if (length == null) {
-            bytes.size
-        } else if (length < 0) {
-            (bytes.size + length).coerceAtLeast(s)
-        } else {
-            (s + length).coerceAtMost(bytes.size)
+        val rawStart = if (start < 0) (bytes.size + start).coerceAtLeast(0) else start.coerceAtMost(bytes.size)
+        val isUtf16 = enc == "UTF-16LE" || enc == "UTF-16BE" || enc == "UTF-16"
+        val isSingleByte = enc == "ASCII" || enc == "ISO-8859-1" || enc == "Windows-1252"
+
+        var startPos = when {
+            isSingleByte -> rawStart
+            isUtf16 -> rawStart and 1.inv()
+            else -> {
+                var p = rawStart
+                while (p > 0 && ((bytes[p].toInt() and 0xC0) == 0x80)) p--
+                p
+            }
         }
-        if (s >= e) return ByteArray(0)
-        if (enc == "ASCII" || enc == "ISO-8859-1" || enc == "Windows-1252") {
-            return bytes.copyOfRange(s, e)
+        val rawEnd = when {
+            length == null -> bytes.size
+            length < 0 -> (bytes.size + length).coerceAtLeast(startPos)
+            else -> (startPos + length).coerceAtMost(bytes.size)
         }
-        if (enc == "UTF-16LE" || enc == "UTF-16BE" || enc == "UTF-16") {
-            val alignedS = s and 1.inv()
-            val alignedE = e and 1.inv()
-            return if (alignedS >= alignedE) ByteArray(0) else bytes.copyOfRange(alignedS, alignedE)
+        if (startPos >= rawEnd) return ByteArray(0)
+        if (isSingleByte) {
+            return bytes.copyOfRange(startPos, rawEnd)
         }
-        // UTF-8: walk back s to leading byte, walk back e if inside multi-byte sequence
-        var startPos = s
-        while (startPos > 0 && ((bytes[startPos].toInt() and 0xC0) == 0x80)) {
-            startPos--
+        if (isUtf16) {
+            val alignedE = rawEnd and 1.inv()
+            return if (startPos >= alignedE) ByteArray(0) else bytes.copyOfRange(startPos, alignedE)
         }
-        var endPos = e
+        var endPos = rawEnd
         if (endPos < bytes.size && ((bytes[endPos].toInt() and 0xC0) == 0x80)) {
             while (endPos > startPos && ((bytes[endPos].toInt() and 0xC0) == 0x80)) {
                 endPos--

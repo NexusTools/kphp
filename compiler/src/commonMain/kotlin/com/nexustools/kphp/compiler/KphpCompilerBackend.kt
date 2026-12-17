@@ -28,8 +28,4 @@ internal expect object KphpCompilerBackend {
         isNoop: Boolean,
         optimizationReport: PhpOptimizationReport?
     ): KphpBundleArtifact
-
-    fun readCompiledObjectField(target: Any, name: String): Pair<Boolean, Any?>
-
-    fun writeCompiledObjectField(target: Any, name: String, value: Any?): Boolean
 }

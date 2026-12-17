@@ -1,15 +1,18 @@
 package com.nexustools.kphp.extensions.mbstring
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpValue
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `mbstring` extension providing multi-byte string operations across UTF-8, UTF-16,
@@ -27,6 +30,28 @@ class MbstringExtension : PhpExtension(), KphpExtensionProvider {
     private companion object {
         const val INTERNAL_ENC_KEY = "mbstring_internal_encoding"
         const val REGEX_ENC_KEY = "mbstring_regex_encoding"
+        const val SPLIT_REGEX_CACHE_MAX = 128
+        val splitRegexLock = KNodePlatformLock()
+        val splitRegexCache = LinkedHashMap<String, Regex>(32)
+
+        fun getOrCompileSplitRegex(pattern: String): Regex {
+            splitRegexLock.withLock {
+                splitRegexCache.remove(pattern)?.let { hit ->
+                    splitRegexCache[pattern] = hit
+                    return hit
+                }
+            }
+            val compiled = Regex(pattern)
+            splitRegexLock.withLock {
+                splitRegexCache.remove(pattern)
+                splitRegexCache[pattern] = compiled
+                while (splitRegexCache.size > SPLIT_REGEX_CACHE_MAX) {
+                    val eldest = splitRegexCache.keys.firstOrNull() ?: break
+                    splitRegexCache.remove(eldest)
+                }
+            }
+            return compiled
+        }
     }
 
     override fun register(registrar: KphpExtensionRegistrar) {
@@ -36,18 +61,43 @@ class MbstringExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -59,13 +109,16 @@ class MbstringExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -233,8 +286,9 @@ class MbstringExtension : PhpExtension(), KphpExtensionProvider {
             val str = (args.getOrNull(1)?.get() ?: PhpValue.PhpString.EMPTY).toPhpString(ctx)
             val limit = args.getOrNull(2)?.get()?.toPhpInt()?.toInt() ?: -1
             val regex = try {
-                Regex(pattern)
-            } catch (_: Throwable) {
+                getOrCompileSplitRegex(pattern)
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@PhpFunction PhpValue.PhpBool.FALSE
             }
             val parts = if (limit > 0) str.split(regex, limit) else str.split(regex)

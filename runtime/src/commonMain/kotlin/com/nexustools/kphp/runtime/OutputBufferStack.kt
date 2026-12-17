@@ -94,11 +94,7 @@ class OutputBufferStack {
         if (top.chunkSize > 0 && top.byteLength >= top.chunkSize && ctx != null) {
             val chunk = top.drainString()
             val transformed = applyCallback(ctx, top.callback, chunk, PHP_OUTPUT_HANDLER_WRITE)
-            if (stack.size > 1) {
-                stack[stack.size - 2].appendUtf8(transformed)
-            } else {
-                ctx.writeStdout(transformed)
-            }
+            emitBelowTop(ctx, transformed)
         }
     }
 
@@ -127,7 +123,7 @@ class OutputBufferStack {
         val layer = stack.last()
         val content = layer.drainString()
         val transformed = applyCallback(ctx, layer.callback, content, PHP_OUTPUT_HANDLER_FLUSH)
-        emitToParentOrStdout(ctx, transformed)
+        emitBelowTop(ctx, transformed)
         return true
     }
 
@@ -189,6 +185,15 @@ class OutputBufferStack {
             "buffer_size" to PhpValue.PhpInt.of(maxOf(16384L, layer.byteLength.toLong())),
             "buffer_used" to PhpValue.PhpInt.of(layer.byteLength.toLong())
         )
+
+    private fun emitBelowTop(ctx: PhpContext?, content: String) {
+        if (stack.size > 1) {
+            stack[stack.size - 2].appendUtf8(content)
+        } else if (ctx != null) {
+            if (content.isNotEmpty()) ctx.flushHeaders()
+            ctx.writeStdout(content)
+        }
+    }
 
     private fun emitToParentOrStdout(ctx: PhpContext?, content: String) {
         if (stack.isNotEmpty()) {

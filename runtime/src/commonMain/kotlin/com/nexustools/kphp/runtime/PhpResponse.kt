@@ -15,6 +15,8 @@ class PhpResponse(
     var headersSentLine: Int = 0
 
     fun setHeader(name: String, value: String, replace: Boolean = true) {
+        ensureNoControlChars("Header name", name)
+        ensureNoControlChars("Header value", value)
         if (headersSent) return
         if (replace) {
             headers.removeAll { it.name.equals(name, ignoreCase = true) }
@@ -58,6 +60,11 @@ class PhpResponse(
         raw: Boolean = false,
         samesite: String = ""
     ) {
+        ensureNoControlChars("Cookie name", name)
+        ensureNoControlChars("Cookie value", value)
+        ensureNoControlChars("Cookie path", path)
+        ensureNoControlChars("Cookie domain", domain)
+        ensureNoControlChars("Cookie samesite", samesite)
         if (headersSent) return
         val encodedName = if (raw) name else encodeUrlComponent(name)
         val encodedValue = if (raw) value else encodeUrlComponent(value)
@@ -75,6 +82,15 @@ class PhpResponse(
     }
 
     companion object {
+        private fun ensureNoControlChars(field: String, value: String) {
+            for (i in 0 until value.length) {
+                val ch = value[i]
+                if (ch == '\r' || ch == '\n' || ch == '\u0000') {
+                    throw PhpValueError("$field may not contain CR, LF, or NUL bytes")
+                }
+            }
+        }
+
         private const val HEX = "0123456789ABCDEF"
         private val DAYS = arrayOf("Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed")
         private val MONTHS = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")

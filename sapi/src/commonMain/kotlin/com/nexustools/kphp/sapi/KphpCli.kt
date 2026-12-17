@@ -15,6 +15,7 @@ import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpThrowable
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.Superglobals
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Full PHP 8.5 CLI SAPI (`-r`, `-f`, `-l` lint, `-d key=val`, `-m`, `-v`/`--version`,
@@ -167,176 +168,182 @@ class KphpCli(
             return KphpCliResult(0, out.toString(), err.toString())
         }
 
-        val engine = engineFactory()
-        val compilerOpts = KphpCompilerOptions(
-            tier = opts.tier,
-            allowInterpreterFallback = opts.allowInterpreterFallback || opts.tier == null,
-            fileLoader = fileLoader
-        )
-        val compiler = KphpCompiler(engine = engine, options = compilerOpts)
-        compiler.loadBundledExtensions()
-        for (extSpec in opts.extensionPaths) {
-            try {
-                loadExtensionSpec(compiler, extSpec)
-            } catch (t: Throwable) {
-                writeErr("Warning: Failed to load extension '$extSpec': ${t.message}\n")
-            }
-        }
-
-        if (opts.showVersion) {
-            writeOut("PHP ${PhpEngine.VERSION}-kphp (cli) (JitDynamo tier=${KphpCompiler.defaultTier()})\n")
-            return KphpCliResult(0, out.toString(), err.toString())
-        }
-
-        if (opts.showModules) {
-            val names = LinkedHashSet<String>()
-            names.add("Core")
-            names.add("standard")
-            names.add("SPL")
-            names.add("Reflection")
-            names.add("date")
-            for (ext in engine.extensions.values) {
-                names.add(ext.name)
-            }
-            for (desc in compiler.registrar.registeredDescriptors.values) {
-                names.add(desc.name)
-            }
-            writeOut("[PHP Modules]\n")
-            for (n in names.sortedBy { it.lowercase() }) {
-                writeOut("$n\n")
-            }
-            return KphpCliResult(0, out.toString(), err.toString())
-        }
-
-        if (opts.lintOnly) {
-            val targetPath = opts.filePath ?: "Standard input code"
-            val src = if (opts.filePath != null) {
-                KphpSapiRequestSupport.loadFileText(opts.filePath, fileLoader)
-                    ?: run {
-                        val msg = "Could not open input file: ${opts.filePath}\n"
-                        writeErr(msg)
-                        return KphpCliResult(1, out.toString(), err.toString(), lintValid = false)
-                    }
-            } else {
-                stdinContent ?: ""
-            }
-            return try {
-                PhpParser(src, targetPath).parse()
-                writeOut("No syntax errors detected in $targetPath\n")
-                KphpCliResult(0, out.toString(), err.toString(), lintValid = true)
-            } catch (e: PhpParseException) {
-                val msg = "Parse error: ${e.message} in $targetPath on line ${e.span.startLine}\n"
-                writeOut(msg)
-                KphpCliResult(255, out.toString(), err.toString(), lintValid = false)
-            }
-        }
-
-        if (opts.builtInServerAddress != null) {
-            val addrParts = opts.builtInServerAddress.split(':')
-            val host = addrParts[0].ifEmpty { "127.0.0.1" }
-            val port = addrParts.getOrNull(1)?.toIntOrNull() ?: 8000
-            val docRoot = opts.documentRoot ?: KNodeProcess.cwd()
-            val server = KphpHttpServer(
-                documentRoot = docRoot,
-                compiler = compiler,
-                routerScript = opts.routerScript,
-                iniOverrides = opts.iniOverrides,
+        return engineFactory().use { engine ->
+            val compilerOpts = KphpCompilerOptions(
+                tier = opts.tier,
+                allowInterpreterFallback = opts.allowInterpreterFallback,
                 fileLoader = fileLoader
             )
-            val loop = KNodeEventLoop.current()
-            loop.withCurrent {
-                server.listen(port = port, host = host) { boundPort ->
-                    writeOut("KPHP ${PhpEngine.VERSION} Development Server (http://$host:$boundPort) started\n")
+            val compiler = KphpCompiler(engine = engine, options = compilerOpts)
+            compiler.loadBundledExtensions()
+            for (extSpec in opts.extensionPaths) {
+                try {
+                    loadExtensionSpec(compiler, extSpec)
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                    writeErr("Warning: Failed to load extension '$extSpec': ${t.message}\n")
                 }
             }
-            loop.run()
-            return KphpCliResult(0, out.toString(), err.toString())
-        }
 
-        val (sourceCode, scriptFile, effectiveArgv) = when {
-            opts.runCode != null -> {
-                val raw = opts.runCode
-                val wrapped = if (raw.contains("<?php") || raw.contains("<?=")) raw else "<?php\n$raw"
-                Triple(wrapped, "Command line code", listOf("Standard input code") + opts.scriptArgs)
+            if (opts.showVersion) {
+                writeOut("PHP ${PhpEngine.VERSION}-kphp (cli) (JitDynamo tier=${KphpCompiler.defaultTier()})\n")
+                return@use KphpCliResult(0, out.toString(), err.toString())
             }
-            opts.filePath != null -> {
-                val loaded = KphpSapiRequestSupport.loadFileText(opts.filePath, fileLoader)
-                    ?: run {
-                        val msg = "Could not open input file: ${opts.filePath}\n"
-                        writeErr(msg)
-                        return KphpCliResult(1, out.toString(), err.toString())
-                    }
-                val argvList = listOf(opts.filePath) + opts.scriptArgs
-                Triple(loaded, opts.filePath, argvList)
-            }
-            else -> {
-                Triple(stdinContent ?: "<?php\n", "Standard input code", listOf("-"))
-            }
-        }
 
-        val argvArray = PhpValue.PhpArray()
-        for (a in effectiveArgv) argvArray.append(PhpValue.PhpString.fromString(a))
-        val serverMap = linkedMapOf<String, PhpValue>(
-            "argv" to argvArray,
-            "argc" to PhpValue.PhpInt(effectiveArgv.size.toLong()),
-            "PHP_SELF" to PhpValue.PhpString.fromString(scriptFile),
-            "SCRIPT_NAME" to PhpValue.PhpString.fromString(scriptFile),
-            "SCRIPT_FILENAME" to PhpValue.PhpString.fromString(scriptFile)
-        )
-        val superglobals = Superglobals(env = env, server = serverMap)
-        val cwd = if (opts.filePath != null) KNodePath.dirname(opts.filePath).ifEmpty { KNodeProcess.cwd() } else KNodeProcess.cwd()
-        val ctx = PhpContext(
-            engine = engine,
-            cwd = cwd,
-            root = cwd,
-            env = env,
-            superglobals = superglobals,
-            iniOverrides = opts.iniOverrides,
-            stdoutSink = { chunk -> writeOut(chunk) },
-            stderrSink = { chunk -> writeErr(chunk) }
-        )
+            if (opts.showModules) {
+                val names = LinkedHashSet<String>()
+                names.add("Core")
+                names.add("standard")
+                names.add("SPL")
+                names.add("Reflection")
+                names.add("date")
+                for (ext in engine.extensions.values) {
+                    names.add(ext.name)
+                }
+                for (desc in compiler.registrar.registeredDescriptors.values) {
+                    names.add(desc.name)
+                }
+                writeOut("[PHP Modules]\n")
+                for (n in names.sortedBy { it.lowercase() }) {
+                    writeOut("$n\n")
+                }
+                return@use KphpCliResult(0, out.toString(), err.toString())
+            }
 
-        var exitCode = 0
-        var isNoop = false
-        try {
-            val result = compiler.compileSource(
-                source = sourceCode,
-                filePath = scriptFile,
-                contextTemplate = ctx,
-                overrideOptions = compilerOpts.copy(
-                    optimizeStage2 = opts.filePath != null && compilerOpts.optimizeStage2
+            if (opts.lintOnly) {
+                val targetPath = opts.filePath ?: "Standard input code"
+                val src = if (opts.filePath != null) {
+                    KphpSapiRequestSupport.loadFileText(opts.filePath, fileLoader)
+                        ?: run {
+                            val msg = "Could not open input file: ${opts.filePath}\n"
+                            writeErr(msg)
+                            return@use KphpCliResult(1, out.toString(), err.toString(), lintValid = false)
+                        }
+                } else {
+                    stdinContent ?: ""
+                }
+                return@use try {
+                    PhpParser(src, targetPath).parse()
+                    writeOut("No syntax errors detected in $targetPath\n")
+                    KphpCliResult(0, out.toString(), err.toString(), lintValid = true)
+                } catch (e: PhpParseException) {
+                    val msg = "Parse error: ${e.message} in $targetPath on line ${e.span.startLine}\n"
+                    writeOut(msg)
+                    KphpCliResult(255, out.toString(), err.toString(), lintValid = false)
+                }
+            }
+
+            if (opts.builtInServerAddress != null) {
+                val addrParts = opts.builtInServerAddress.split(':')
+                val host = addrParts[0].ifEmpty { "127.0.0.1" }
+                val port = addrParts.getOrNull(1)?.toIntOrNull() ?: 8000
+                val docRoot = opts.documentRoot ?: KNodeProcess.cwd()
+                val server = KphpHttpServer(
+                    documentRoot = docRoot,
+                    compiler = compiler,
+                    routerScript = opts.routerScript,
+                    iniOverrides = opts.iniOverrides,
+                    fileLoader = fileLoader
                 )
-            )
-            isNoop = result.isNoop
-            try {
-                result.execute(ctx)
-            } finally {
-                result.close()
+                val loop = KNodeEventLoop.current()
+                loop.withCurrent {
+                    server.listen(port = port, host = host) { boundPort ->
+                        writeOut("KPHP ${PhpEngine.VERSION} Development Server (http://$host:$boundPort) started\n")
+                    }
+                }
+                loop.run()
+                return@use KphpCliResult(0, out.toString(), err.toString())
             }
-        } catch (exit: PhpExitSignal) {
-            exitCode = exit.exitCode
-        } catch (e: PhpParseException) {
-            writeErr("Parse error: ${e.message} in $scriptFile on line ${e.span.startLine}\n")
-            exitCode = 255
-        } catch (t: PhpThrowable) {
-            writeErr("Fatal error: Uncaught ${t.phpClassName}: ${t.getPhpMessage()} in ${t.phpFile}:${t.phpLine}\n")
-            exitCode = 255
-        } catch (t: Throwable) {
-            writeErr("Error: ${t.message ?: t::class.simpleName}\n")
-            exitCode = 255
-        } finally {
-            ctx.close()
-        }
 
-        if (out.isEmpty() && ctx.outputText.isNotEmpty()) {
-            writeOut(ctx.outputText)
+            val (sourceCode, scriptFile, effectiveArgv) = when {
+                opts.runCode != null -> {
+                    val raw = opts.runCode
+                    val wrapped = if (raw.contains("<?php") || raw.contains("<?=")) raw else "<?php\n$raw"
+                    Triple(wrapped, "Command line code", listOf("Standard input code") + opts.scriptArgs)
+                }
+                opts.filePath != null -> {
+                    val loaded = KphpSapiRequestSupport.loadFileText(opts.filePath, fileLoader)
+                        ?: run {
+                            val msg = "Could not open input file: ${opts.filePath}\n"
+                            writeErr(msg)
+                            return@use KphpCliResult(1, out.toString(), err.toString())
+                        }
+                    val argvList = listOf(opts.filePath) + opts.scriptArgs
+                    Triple(loaded, opts.filePath, argvList)
+                }
+                else -> {
+                    Triple(stdinContent ?: "<?php\n", "Standard input code", listOf("-"))
+                }
+            }
+
+            val argvArray = PhpValue.PhpArray()
+            for (a in effectiveArgv) argvArray.append(PhpValue.PhpString.fromString(a))
+            val serverMap = linkedMapOf<String, PhpValue>(
+                "argv" to argvArray,
+                "argc" to PhpValue.PhpInt(effectiveArgv.size.toLong()),
+                "PHP_SELF" to PhpValue.PhpString.fromString(scriptFile),
+                "SCRIPT_NAME" to PhpValue.PhpString.fromString(scriptFile),
+                "SCRIPT_FILENAME" to PhpValue.PhpString.fromString(scriptFile)
+            )
+            val superglobals = Superglobals(env = env, server = serverMap)
+            val cwd = if (opts.filePath != null) KNodePath.dirname(opts.filePath).ifEmpty { KNodeProcess.cwd() } else KNodeProcess.cwd()
+            val ctx = PhpContext(
+                engine = engine,
+                cwd = cwd,
+                root = cwd,
+                env = env,
+                superglobals = superglobals,
+                iniOverrides = opts.iniOverrides,
+                stdoutSink = { chunk -> writeOut(chunk) },
+                stderrSink = { chunk -> writeErr(chunk) }
+            )
+
+            var exitCode = 0
+            var isNoop = false
+            try {
+                val result = compiler.compileSource(
+                    source = sourceCode,
+                    filePath = scriptFile,
+                    contextTemplate = ctx,
+                    overrideOptions = compilerOpts.copy(
+                        optimizeStage2 = opts.filePath != null && compilerOpts.optimizeStage2
+                    )
+                )
+                isNoop = result.isNoop
+                try {
+                    result.execute(ctx)
+                } finally {
+                    result.close()
+                }
+                if (ctx.hasExited) {
+                    exitCode = ctx.exitCode
+                }
+            } catch (exit: PhpExitSignal) {
+                exitCode = exit.exitCode
+            } catch (e: PhpParseException) {
+                writeErr("Parse error: ${e.message} in $scriptFile on line ${e.span.startLine}\n")
+                exitCode = 255
+            } catch (t: PhpThrowable) {
+                writeErr("Fatal error: Uncaught ${t.phpClassName}: ${t.getPhpMessage()} in ${t.phpFile}:${t.phpLine}\n")
+                exitCode = 255
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error) throw t
+                writeErr("Error: ${t.message ?: t::class.simpleName}\n")
+                exitCode = 255
+            } finally {
+                ctx.close()
+            }
+
+            if (out.isEmpty() && ctx.outputText.isNotEmpty()) {
+                writeOut(ctx.outputText)
+            }
+            KphpCliResult(
+                exitCode = exitCode,
+                stdout = out.toString(),
+                stderr = err.toString(),
+                isNoop = isNoop
+            )
         }
-        return KphpCliResult(
-            exitCode = exitCode,
-            stdout = out.toString(),
-            stderr = err.toString(),
-            isNoop = isNoop
-        )
     }
 
     private fun parseIniAssignment(

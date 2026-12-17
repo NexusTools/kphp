@@ -51,6 +51,7 @@ kotlin {
             api("com.nexustools.knode.modules:net:0.1.0-SNAPSHOT")
             api("com.nexustools.knode.modules:tls:0.1.0-SNAPSHOT")
             api("com.nexustools.knode.modules:crypto:0.1.0-SNAPSHOT")
+            api("com.nexustools.knode.modules:fs:0.1.0-SNAPSHOT")
         }
         val commonJest = maybeCreate("commonJest").apply {
             dependencies {

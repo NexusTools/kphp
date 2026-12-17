@@ -1,19 +1,16 @@
 package com.nexustools.kphp.extensions.json
 
 import com.nexustools.jitdynamo.ir.DynamoBasicBlock
-import com.nexustools.jitdynamo.ir.DynamoClassDecl
-import com.nexustools.jitdynamo.ir.DynamoConstantPool
-import com.nexustools.jitdynamo.ir.DynamoEnumDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoModule
-import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPassContext
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPhase
+import com.nexustools.kphp.abi.KphpIrRewriteHelpers
 import com.nexustools.kphp.runtime.PhpValue
 
 /**
@@ -42,7 +39,7 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
             return updatedFn
         }
 
-        val rewritten = rewriteModuleFunctions(currentModule, ::transformFn)
+        val rewritten = KphpIrRewriteHelpers.rewriteModuleFunctions(currentModule, ::transformFn)
         return if (anyModuleChanged) {
             rewritten.copy(precompiledArtifactPool = currentModule.precompiledArtifactPool)
         } else {
@@ -130,7 +127,7 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
                         regTypes.add(DynamoType.Dynamic)
                         knownPlans[planReg] = JsonCodecPlan("json_encode", flags.toInt(), depth.toInt(), null)
                         val (f1, loadPlan) = context.buildLoadPrecompiledObject(currentFn, planReg, planDesc, instr.line)
-                        val (f2, symIdx) = internSymbol(f1, "__kphp_json_encode_planned")
+                        val (f2, symIdx) = KphpIrRewriteHelpers.internSymbol(f1, "__kphp_json_encode_planned")
                         currentFn = f2
                         outInstrs.add(loadPlan)
                         outInstrs.add(
@@ -190,7 +187,7 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
                         regTypes.add(DynamoType.Dynamic)
                         knownPlans[planReg] = JsonCodecPlan("json_decode", flags.toInt(), depth.toInt(), assocBool)
                         val (f1, loadPlan) = context.buildLoadPrecompiledObject(currentFn, planReg, planDesc, instr.line)
-                        val (f2, symIdx) = internSymbol(f1, "__kphp_json_decode_planned")
+                        val (f2, symIdx) = KphpIrRewriteHelpers.internSymbol(f1, "__kphp_json_decode_planned")
                         currentFn = f2
                         outInstrs.add(loadPlan)
                         outInstrs.add(
@@ -246,7 +243,7 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
                         regTypes.add(DynamoType.Dynamic)
                         knownPlans[planReg] = JsonCodecPlan("json_validate", flags.toInt(), depth.toInt(), true)
                         val (f1, loadPlan) = context.buildLoadPrecompiledObject(currentFn, planReg, planDesc, instr.line)
-                        val (f2, symIdx) = internSymbol(f1, "__kphp_json_validate_planned")
+                        val (f2, symIdx) = KphpIrRewriteHelpers.internSymbol(f1, "__kphp_json_validate_planned")
                         currentFn = f2
                         outInstrs.add(loadPlan)
                         outInstrs.add(
@@ -310,7 +307,7 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
         if (constVal === UNSET_CONST) return null
         val phpVal = toScalarPhpValue(constVal) ?: return null
         val encoded = JsonCodec.encodeConstantOrNull(phpVal, flags, depth) ?: return null
-        val (fNext, strIdx) = internString(fn, encoded)
+        val (fNext, strIdx) = KphpIrRewriteHelpers.internString(fn, encoded)
         localConsts[dst] = encoded
         return fNext to DynamoInstruction(
             opcode = DynamoOpcode.CONST_STR,
@@ -374,18 +371,18 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
         }
         is PhpValue.PhpInt -> {
             localConsts[dst] = value.value
-            val (f1, idx) = internInt(fn, value.value)
+            val (f1, idx) = KphpIrRewriteHelpers.internInt(fn, value.value)
             f1 to DynamoInstruction(opcode = DynamoOpcode.CONST_I64, dst = dst, constIndex = idx, immLong = value.value, line = line)
         }
         is PhpValue.PhpFloat -> {
             localConsts[dst] = value.value
-            val (f1, idx) = internDouble(fn, value.value)
+            val (f1, idx) = KphpIrRewriteHelpers.internDouble(fn, value.value)
             f1 to DynamoInstruction(opcode = DynamoOpcode.CONST_F64, dst = dst, constIndex = idx, immDouble = value.value, line = line)
         }
         is PhpValue.PhpString -> {
             val s = value.asUtf8String()
             localConsts[dst] = s
-            val (f1, idx) = internString(fn, s)
+            val (f1, idx) = KphpIrRewriteHelpers.internString(fn, s)
             f1 to DynamoInstruction(opcode = DynamoOpcode.CONST_STR, dst = dst, constIndex = idx, line = line)
         }
         else -> null
@@ -475,130 +472,3 @@ class JsonIrOptimizationPass : DynamoIrOptimizationPass {
         private val INVALID_OPT = Any()
     }
 }
-
-private fun internSymbol(fn: DynamoFunctionDecl, symbol: String): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.symbols
-    for (i in existing.indices) {
-        if (existing[i] == symbol) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = pool.doubles,
-        strings = pool.strings,
-        symbols = existing + symbol,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internString(fn: DynamoFunctionDecl, value: String): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.strings
-    for (i in existing.indices) {
-        if (existing[i] == value) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = pool.doubles,
-        strings = existing + value,
-        symbols = pool.symbols,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internInt(fn: DynamoFunctionDecl, value: Long): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.ints
-    for (i in existing.indices) {
-        if (existing[i] == value) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = existing + value,
-        doubles = pool.doubles,
-        strings = pool.strings,
-        symbols = pool.symbols,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun internDouble(fn: DynamoFunctionDecl, value: Double): Pair<DynamoFunctionDecl, Int> {
-    val existing = fn.constantPool.doubles
-    val bits = value.toRawBits()
-    for (i in existing.indices) {
-        if (existing[i].toRawBits() == bits) return fn to i
-    }
-    val pool = fn.constantPool
-    val updated = DynamoConstantPool(
-        ints = pool.ints,
-        doubles = existing + value,
-        strings = pool.strings,
-        symbols = pool.symbols,
-        byteBlobs = pool.byteBlobs,
-        regexDescriptors = pool.regexDescriptors,
-        formatTemplates = pool.formatTemplates,
-        precompiledArtifacts = pool.precompiledArtifacts
-    )
-    return fn.copy(constantPool = updated) to existing.size
-}
-
-private fun rewriteFnAndNested(
-    fn: DynamoFunctionDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoFunctionDecl {
-    val transformedSelf = transform(fn)
-    if (transformedSelf.nestedFunctions.isEmpty()) return transformedSelf
-    return transformedSelf.copy(
-        nestedFunctions = transformedSelf.nestedFunctions.map { rewriteFnAndNested(it, transform) }
-    )
-}
-
-private fun rewriteClassFunctions(
-    cls: DynamoClassDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoClassDecl = cls.copy(
-    constructors = cls.constructors.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    methods = cls.methods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    staticMethods = cls.staticMethods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    nestedClasses = cls.nestedClasses.map { rewriteClassFunctions(it, transform) }
-)
-
-private fun rewriteEnumFunctions(
-    en: DynamoEnumDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoEnumDecl = en.copy(
-    methods = en.methods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) },
-    staticMethods = en.staticMethods.map { it.copy(function = rewriteFnAndNested(it.function, transform)) }
-)
-
-private fun rewriteNamespaceFunctions(
-    ns: DynamoNamespaceDecl,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoNamespaceDecl = ns.copy(
-    namespaces = ns.namespaces.map { rewriteNamespaceFunctions(it, transform) },
-    classes = ns.classes.map { rewriteClassFunctions(it, transform) },
-    enums = ns.enums.map { rewriteEnumFunctions(it, transform) },
-    functions = ns.functions.map { rewriteFnAndNested(it, transform) }
-)
-
-private fun rewriteModuleFunctions(
-    module: DynamoModule,
-    transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
-): DynamoModule = module.copy(
-    topLevelInit = module.topLevelInit?.let { rewriteFnAndNested(it, transform) },
-    functions = module.functions.map { rewriteFnAndNested(it, transform) },
-    classes = module.classes.map { rewriteClassFunctions(it, transform) },
-    enums = module.enums.map { rewriteEnumFunctions(it, transform) },
-    namespaces = module.namespaces.map { rewriteNamespaceFunctions(it, transform) }
-)

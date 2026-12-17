@@ -131,6 +131,31 @@ object GdJpegCodec {
         return null
     }
 
+    fun probeAppMarkers(data: ByteArray): Map<String, ByteArray> {
+        if (!isJpeg(data)) return emptyMap()
+        val markers = LinkedHashMap<String, ByteArray>()
+        var pos = 2
+        while (pos + 2 <= data.size) {
+            if ((data[pos].toInt() and 0xFF) != 0xFF) { pos++; continue }
+            while (pos < data.size && (data[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= data.size) break
+            val marker = data[pos++].toInt() and 0xFF
+            if (marker == 0xD9 || marker == 0xDA) break
+            if (marker == 0x00 || (marker in 0xD0..0xD8)) continue
+            if (pos + 2 > data.size) break
+            val segLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > data.size) break
+            if (marker in 0xE0..0xEF) {
+                val key = "APP${marker - 0xE0}"
+                if (!markers.containsKey(key)) {
+                    markers[key] = data.copyOfRange(pos + 2, pos + segLen)
+                }
+            }
+            pos += segLen
+        }
+        return markers
+    }
+
     fun encode(img: GdImageBuffer, quality: Int = 75): ByteArray {
         val q = quality.coerceIn(1, 100)
         val scale = if (q < 50) 5000 / q else 200 - 2 * q

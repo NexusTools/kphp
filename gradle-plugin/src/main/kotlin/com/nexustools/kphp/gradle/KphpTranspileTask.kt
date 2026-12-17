@@ -82,13 +82,26 @@ abstract class KphpTranspileTask : DefaultTask() {
     fun transpile() {
         val outDir = outputDirectory.get().asFile
         outDir.mkdirs()
+        val canonicalOutRoot = outDir.canonicalFile.toPath()
 
         val srcDir = sourceDirectory.orNull?.asFile
+        val canonicalSrcRoot = srcDir?.canonicalFile?.toPath()
         val entryRaw = entrypointPath.orNull?.takeIf { it.isNotBlank() }
+        if (entryRaw != null) {
+            require('\u0000' !in entryRaw) { "Invalid entrypoint path containing NUL byte" }
+        }
         val resolvedEntry = when {
             entryRaw != null -> {
                 val f = File(entryRaw)
-                if (f.isAbsolute || srcDir == null) f else File(srcDir, entryRaw)
+                if (f.isAbsolute || srcDir == null) {
+                    f
+                } else {
+                    val candidate = File(srcDir, entryRaw)
+                    require(candidate.canonicalFile.toPath().startsWith(canonicalSrcRoot!!)) {
+                        "Entrypoint path escapes source directory: $entryRaw"
+                    }
+                    candidate
+                }
             }
             srcDir != null && File(srcDir, "index.php").isFile -> File(srcDir, "index.php")
             else -> null
@@ -98,15 +111,20 @@ abstract class KphpTranspileTask : DefaultTask() {
         val optLevel = parseOptimizationLevel(optimizationLevel.get())
         val wMode = parseWrapperMode(wrapperMode.get())
         val loader = PhpFileLoader { path ->
+            if ('\u0000' in path) return@PhpFileLoader null
             val direct = File(path)
-            when {
-                direct.isFile -> direct.readText(Charsets.UTF_8)
-                srcDir != null -> {
-                    val rel = File(srcDir, path.trimStart('/'))
-                    if (rel.isFile) rel.readText(Charsets.UTF_8) else null
+            if (direct.isFile) {
+                if (canonicalSrcRoot == null || direct.canonicalFile.toPath().startsWith(canonicalSrcRoot)) {
+                    return@PhpFileLoader direct.readText(Charsets.UTF_8)
                 }
-                else -> null
             }
+            if (srcDir != null && canonicalSrcRoot != null) {
+                val rel = File(srcDir, path.trimStart('/'))
+                if (rel.canonicalFile.toPath().startsWith(canonicalSrcRoot) && rel.isFile) {
+                    return@PhpFileLoader rel.readText(Charsets.UTF_8)
+                }
+            }
+            null
         }
 
         if (resolvedEntry == null || !resolvedEntry.isFile) {
@@ -150,7 +168,11 @@ abstract class KphpTranspileTask : DefaultTask() {
                 if (genericUiBridge.get() && artifact.target == KphpBundleTarget.KOTLIN_WRAPPERS) {
                     val bridgePair = JitDynamoBridgeGenerator().generateBridge(compiled.module, wMode, artifact.textSources)
                     if (bridgePair != null) {
+                        require('\u0000' !in bridgePair.first) { "Invalid bridge path containing NUL byte" }
                         val bFile = File(outDir, bridgePair.first)
+                        require(bFile.canonicalFile.toPath().startsWith(canonicalOutRoot)) {
+                            "Bridge output path escapes output directory: ${bridgePair.first}"
+                        }
                         bFile.parentFile?.mkdirs()
                         bFile.writeText(bridgePair.second, Charsets.UTF_8)
                     }

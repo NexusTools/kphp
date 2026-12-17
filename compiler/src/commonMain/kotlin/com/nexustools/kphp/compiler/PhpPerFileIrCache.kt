@@ -1,5 +1,6 @@
 package com.nexustools.kphp.compiler
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.optimizer.PhpFileLoader
 
 /**
@@ -10,6 +11,7 @@ import com.nexustools.kphp.optimizer.PhpFileLoader
  * re-parsed, or Stage-1 re-optimized.
  */
 class PhpPerFileIrCache {
+    private val lock = KNodePlatformLock()
     private val entries = LinkedHashMap<String, PhpFileIrCacheEntry>()
 
     var statChecks: Int = 0
@@ -20,12 +22,12 @@ class PhpPerFileIrCache {
         private set
 
     val size: Int
-        get() = entries.size
+        get() = lock.withLock { entries.size }
 
-    fun cachedPaths(): Set<String> = entries.keys.toSet()
+    fun cachedPaths(): Set<String> = lock.withLock { entries.keys.toSet() }
 
     fun peek(path: String): PhpFileIrCacheEntry? =
-        entries[PhpFileLoader.canonicalizePath(path)]
+        lock.withLock { entries[PhpFileLoader.canonicalizePath(path)] }
 
     /**
      * Fast path for disk-backed compilation: performs a stat-only check when [customLoader] is
@@ -38,71 +40,90 @@ class PhpPerFileIrCache {
         customLoader: PhpFileLoader? = null
     ): PhpFileIrCacheEntry? {
         val canonical = PhpFileLoader.canonicalizePath(path)
-        val existing = entries[canonical] ?: return null
-        if (existing.stage1Signature != stage1Signature) {
-            entries.remove(canonical)
-            return null
-        }
-        if (customLoader == null) {
-            statChecks++
-            val stat = PhpFileFingerprint.statDisk(canonical)
-            if (stat == null) {
+        val existing = lock.withLock {
+            val found = entries[canonical] ?: return null
+            if (found.stage1Signature != stage1Signature) {
                 entries.remove(canonical)
                 return null
             }
+            found
+        }
+        if (customLoader == null) {
+            val stat = PhpFileFingerprint.statDisk(canonical)
+            if (stat == null) {
+                lock.withLock {
+                    statChecks++
+                    entries.remove(canonical)
+                }
+                return null
+            }
             if (existing.fingerprint.matchesStatOnly(stat.first, stat.second)) {
-                cacheHits++
-                diskReadsAvoided++
+                lock.withLock {
+                    statChecks++
+                    cacheHits++
+                    diskReadsAvoided++
+                }
                 return existing
             }
             val reloaded = PhpFileFingerprint.readFromDisk(canonical)
             if (reloaded == null) {
-                entries.remove(canonical)
+                lock.withLock {
+                    statChecks++
+                    entries.remove(canonical)
+                }
                 return null
             }
             val (newFp, _) = reloaded
             if (existing.fingerprint.matchesContent(newFp)) {
                 val refreshed = existing.copy(fingerprint = newFp)
-                entries[canonical] = refreshed
-                cacheHits++
+                lock.withLock {
+                    statChecks++
+                    entries[canonical] = refreshed
+                    cacheHits++
+                }
                 return refreshed
             }
-            entries.remove(canonical)
+            lock.withLock {
+                statChecks++
+                entries.remove(canonical)
+            }
             return null
         }
 
         val currentSource = customLoader.load(canonical) ?: customLoader.load(path)
         if (currentSource == null) {
-            entries.remove(canonical)
+            lock.withLock { entries.remove(canonical) }
             return null
         }
         val currentFp = PhpFileFingerprint.fromText(canonical, existing.fingerprint.mtimeMs, currentSource)
         if (existing.fingerprint.matchesContent(currentFp)) {
-            cacheHits++
+            lock.withLock { cacheHits++ }
             return existing
         }
-        entries.remove(canonical)
+        lock.withLock { entries.remove(canonical) }
         return null
     }
 
     fun put(entry: PhpFileIrCacheEntry) {
-        entries[entry.fingerprint.canonicalPath] = entry
+        lock.withLock {
+            entries[entry.fingerprint.canonicalPath] = entry
+        }
     }
 
     fun invalidateFile(path: String): Boolean {
         val canonical = PhpFileLoader.canonicalizePath(path)
-        return entries.remove(canonical) != null
+        return lock.withLock { entries.remove(canonical) != null }
     }
 
-    fun invalidateFiles(paths: Collection<String>): Int {
+    fun invalidateFiles(paths: Collection<String>): Int = lock.withLock {
         var removed = 0
         for (p in paths) {
             if (invalidateFile(p)) removed++
         }
-        return removed
+        removed
     }
 
     fun clear() {
-        entries.clear()
+        lock.withLock { entries.clear() }
     }
 }

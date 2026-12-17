@@ -6,6 +6,7 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
 import com.nexustools.kphp.compiler.KphpCompiler
 import com.nexustools.kphp.optimizer.PhpFileLoader
@@ -23,18 +24,37 @@ class KphpFastCgiServer(
     private val iniOverrides: Map<String, String> = emptyMap(),
     private val fileLoader: PhpFileLoader? = null
 ) {
+    private class ByteAccumulator {
+        private var buf = ByteArray(0)
+        var size: Int = 0
+            private set
+
+        fun append(src: ByteArray) {
+            if (src.isEmpty()) return
+            val needed = size + src.size
+            if (needed > buf.size) {
+                buf = buf.copyOf(maxOf(needed, maxOf(64, buf.size * 2)))
+            }
+            src.copyInto(buf, destinationOffset = size)
+            size = needed
+        }
+
+        fun toByteArray(): ByteArray = if (size == 0) ByteArray(0) else buf.copyOf(size)
+    }
+
     private class ActiveRequest(
         val requestId: Int,
         val role: Int,
         val keepConnection: Boolean
     ) {
-        val paramsBytes = mutableListOf<Byte>()
-        val stdinBytes = mutableListOf<Byte>()
+        val paramsBytes = ByteAccumulator()
+        val stdinBytes = ByteAccumulator()
         var paramsComplete: Boolean = false
         var params: LinkedHashMap<String, String> = LinkedHashMap()
         var aborted: Boolean = false
     }
 
+    private val stateLock = KNodePlatformLock()
     private var netServer: KNodeNetServer? = null
     private var errorHandler: ((Throwable) -> Unit)? = null
     private val openSockets = mutableListOf<KNodeNetSocket>()
@@ -67,8 +87,11 @@ class KphpFastCgiServer(
     }
 
     fun close(): KNodePromise<Unit> {
-        val sockets = openSockets.toList()
-        openSockets.clear()
+        val sockets = stateLock.withLock {
+            val copy = openSockets.toList()
+            openSockets.clear()
+            copy
+        }
         for (sock in sockets) {
             sock.destroy()
         }
@@ -88,13 +111,21 @@ class KphpFastCgiServer(
     }
 
     private fun attachConnection(socket: KNodeNetSocket) {
-        openSockets.add(socket)
+        stateLock.withLock { openSockets.add(socket) }
         var rxBuffer = ByteArray(0)
         val activeRequests = LinkedHashMap<Int, ActiveRequest>()
 
-        socket.onClose { openSockets.remove(socket) }
+        socket.onClose {
+            stateLock.withLock {
+                openSockets.remove(socket)
+                activeRequests.clear()
+            }
+        }
         socket.onError { err ->
-            openSockets.remove(socket)
+            stateLock.withLock {
+                openSockets.remove(socket)
+                activeRequests.clear()
+            }
             errorHandler?.invoke(err)
         }
         socket.onData { chunk ->
@@ -148,11 +179,13 @@ class KphpFastCgiServer(
                     if (!keepConn) endSocketGracefully(socket)
                     return
                 }
-                activeRequests[rec.requestId] = ActiveRequest(rec.requestId, role, keepConn)
+                stateLock.withLock {
+                    activeRequests[rec.requestId] = ActiveRequest(rec.requestId, role, keepConn)
+                }
             }
 
             KphpFastCgiRecord.FCGI_ABORT_REQUEST -> {
-                val req = activeRequests.remove(rec.requestId)
+                val req = stateLock.withLock { activeRequests.remove(rec.requestId) }
                 req?.aborted = true
                 val endBody = KphpFastCgiRecord.encodeEndRequest(0, KphpFastCgiRecord.FCGI_REQUEST_COMPLETE)
                 socket.write(KNodeBuffer.from(KphpFastCgiRecord.encodeRecord(KphpFastCgiRecord.FCGI_END_REQUEST, rec.requestId, endBody)))
@@ -160,28 +193,32 @@ class KphpFastCgiServer(
             }
 
             KphpFastCgiRecord.FCGI_PARAMS -> {
-                val req = activeRequests[rec.requestId] ?: return
-                if (rec.content.isEmpty()) {
-                    req.paramsComplete = true
-                    req.params = KphpFastCgiRecord.decodeNameValuePairs(req.paramsBytes.toByteArray())
-                } else {
-                    for (b in rec.content) req.paramsBytes.add(b)
+                stateLock.withLock {
+                    val req = activeRequests[rec.requestId] ?: return
+                    if (rec.content.isEmpty()) {
+                        req.paramsComplete = true
+                        req.params = KphpFastCgiRecord.decodeNameValuePairs(req.paramsBytes.toByteArray())
+                    } else {
+                        req.paramsBytes.append(rec.content)
+                    }
                 }
             }
 
             KphpFastCgiRecord.FCGI_STDIN -> {
-                val req = activeRequests[rec.requestId] ?: return
-                if (rec.content.isNotEmpty()) {
-                    for (b in rec.content) req.stdinBytes.add(b)
-                    return
+                val readyReq = stateLock.withLock {
+                    val req = activeRequests[rec.requestId] ?: return
+                    if (rec.content.isNotEmpty()) {
+                        req.stdinBytes.append(rec.content)
+                        return
+                    }
+                    activeRequests.remove(rec.requestId)
+                    if (req.aborted) return
+                    if (!req.paramsComplete && req.paramsBytes.size > 0) {
+                        req.params = KphpFastCgiRecord.decodeNameValuePairs(req.paramsBytes.toByteArray())
+                    }
+                    req
                 }
-                activeRequests.remove(rec.requestId)
-                if (req.aborted) return
-
-                if (!req.paramsComplete && req.paramsBytes.isNotEmpty()) {
-                    req.params = KphpFastCgiRecord.decodeNameValuePairs(req.paramsBytes.toByteArray())
-                }
-                dispatchRequest(socket, req)
+                dispatchRequest(socket, readyReq)
             }
 
             else -> {
@@ -257,29 +294,42 @@ class KphpFastCgiServer(
                 fileLoader = fileLoader
             )
 
-            val headerText = buildString {
-                if (exec.statusCode != 200) {
-                    append("Status: ").append(exec.statusCode).append(' ').append(exec.statusMessage).append("\r\n")
-                }
-                var hasContentType = false
-                for (h in exec.headers) {
-                    if (h.name.equals("Content-Type", ignoreCase = true)) hasContentType = true
-                    append(h.name).append(": ").append(h.value).append("\r\n")
-                }
-                if (!hasContentType) {
-                    append("Content-Type: text/html; charset=UTF-8\r\n")
-                }
-                if (exec.isNoop) {
-                    append("X-Kphp-Noop: true\r\n")
-                }
-                append("\r\n")
-            }.encodeToByteArray()
+            val invalidHeader = exec.headers.firstOrNull { !KphpSapiRequestSupport.isValidOutgoingHeader(it.name, it.value) }
+            if (invalidHeader != null) {
+                errorHandler?.invoke(IllegalArgumentException("Invalid outgoing FastCGI header '${invalidHeader.name}'"))
+                stdoutPayload = (
+                    "Status: 500 Internal Server Error\r\n" +
+                        "Content-Type: text/plain; charset=UTF-8\r\n" +
+                        "\r\n" +
+                        "Invalid response header\n"
+                    ).encodeToByteArray()
+                stderrText = if (exec.stderr.isNotEmpty()) exec.stderr else "Invalid outgoing header\n"
+                exitCode = 1
+            } else {
+                val headerText = buildString {
+                    if (exec.statusCode != 200) {
+                        append("Status: ").append(exec.statusCode).append(' ').append(exec.statusMessage).append("\r\n")
+                    }
+                    var hasContentType = false
+                    for (h in exec.headers) {
+                        if (h.name.equals("Content-Type", ignoreCase = true)) hasContentType = true
+                        append(h.name).append(": ").append(h.value).append("\r\n")
+                    }
+                    if (!hasContentType) {
+                        append("Content-Type: text/html; charset=UTF-8\r\n")
+                    }
+                    if (exec.isNoop) {
+                        append("X-Kphp-Noop: true\r\n")
+                    }
+                    append("\r\n")
+                }.encodeToByteArray()
 
-            stdoutPayload = ByteArray(headerText.size + exec.body.size)
-            headerText.copyInto(stdoutPayload)
-            exec.body.copyInto(stdoutPayload, destinationOffset = headerText.size)
-            stderrText = exec.stderr
-            exitCode = exec.exitCode
+                stdoutPayload = ByteArray(headerText.size + exec.body.size)
+                headerText.copyInto(stdoutPayload)
+                exec.body.copyInto(stdoutPayload, destinationOffset = headerText.size)
+                stderrText = exec.stderr
+                exitCode = exec.exitCode
+            }
         }
 
         for (frame in KphpFastCgiRecord.encodeChunkedStream(KphpFastCgiRecord.FCGI_STDOUT, req.requestId, stdoutPayload)) {

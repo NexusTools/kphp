@@ -1,5 +1,6 @@
 package com.nexustools.kphp.compiler
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.kphp.optimizer.PhpFileLoader
 
 /**
@@ -14,10 +15,11 @@ class PhpDynamicUnitCache : AutoCloseable {
         val result: PhpCompilationResult
     )
 
+    private val lock = KNodePlatformLock()
     private val entries = LinkedHashMap<String, Entry>()
 
     val size: Int
-        get() = entries.size
+        get() = lock.withLock { entries.size }
 
     fun getOrCompile(
         canonicalPath: String,
@@ -26,7 +28,7 @@ class PhpDynamicUnitCache : AutoCloseable {
         compiler: (String, String) -> PhpCompilationResult
     ): PhpCompilationResult {
         val normPath = PhpFileLoader.canonicalizePath(canonicalPath)
-        val existing = entries[normPath]
+        val existing = lock.withLock { entries[normPath] }
         if (existing != null && existing.configSignature == configSignature) {
             if (loader == null) {
                 val stat = PhpFileFingerprint.statDisk(normPath)
@@ -57,27 +59,36 @@ class PhpDynamicUnitCache : AutoCloseable {
             fp = PhpFileFingerprint.fromText(normPath, diskStat?.first ?: -1L, text)
         }
         val compiled = compiler(normPath, text)
-        val old = entries.put(normPath, Entry(fp, configSignature, compiled))
-        old?.result?.close()
+        val old = lock.withLock {
+            entries.put(normPath, Entry(fp, configSignature, compiled))
+        }
+        if (old != null && old.result !== compiled) {
+            old.result.close()
+        }
         return compiled
     }
 
     fun invalidateFiles(paths: Collection<String>): Int {
-        var count = 0
-        for (p in paths) {
-            val norm = PhpFileLoader.canonicalizePath(p)
-            val removed = entries.remove(norm)
-            if (removed != null) {
-                removed.result.close()
-                count++
+        val removed = lock.withLock {
+            val list = ArrayList<Entry>()
+            for (p in paths) {
+                val norm = PhpFileLoader.canonicalizePath(p)
+                entries.remove(norm)?.let { list.add(it) }
             }
+            list
         }
-        return count
+        for (entry in removed) {
+            entry.result.close()
+        }
+        return removed.size
     }
 
     override fun close() {
-        val all = entries.values.toList()
-        entries.clear()
+        val all = lock.withLock {
+            val list = entries.values.toList()
+            entries.clear()
+            list
+        }
         for (e in all) {
             e.result.close()
         }

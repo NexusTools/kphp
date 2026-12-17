@@ -16,6 +16,7 @@ import com.nexustools.kphp.optimizer.PhpOptResult
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
@@ -23,6 +24,7 @@ import com.nexustools.kphp.runtime.PhpParameterMeta
 import com.nexustools.kphp.runtime.PhpReference
 import com.nexustools.kphp.runtime.PhpValue
 import com.nexustools.kphp.runtime.PhpVariableCell
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `pcre` extension backed by a pure-Kotlin PCRE compiler, backtracking NFA engine,
@@ -265,7 +267,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             }
             val matched = try {
                 PcreMatcher(compiled, subj.encodeToByteArray()).find(0) != null
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@DynamoPureIntrinsicEvaluator DynamoConstantEvalResult.Leave
             }
             DynamoConstantEvalResult.Value(if (matched) 1L else 0L)
@@ -282,7 +285,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             }
             val count = try {
                 PcreMatcher(compiled, subj.encodeToByteArray()).findAll(0).size.toLong()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@DynamoPureIntrinsicEvaluator DynamoConstantEvalResult.Leave
             }
             DynamoConstantEvalResult.Value(count)
@@ -306,7 +310,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             }
             val outcome = try {
                 replaceBytes(compiled, rep, subj.encodeToByteArray(), limit)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 return@DynamoPureIntrinsicEvaluator DynamoConstantEvalResult.Leave
             }
             if (fnName == "preg_filter" && !outcome.anyMatched) {
@@ -334,18 +339,43 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             registrar.optimizationRegistrar?.let { registerOptimizations(it) }
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -357,13 +387,16 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -625,7 +658,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
             val matcher = PcreMatcher(compiled, subj.encodeToByteArray())
             val res = if (matchAll) matcher.findAll(0).size.toLong() else if (matcher.find(0) != null) 1L else 0L
             PhpOptResult.Value(PhpCompileTimeValue.IntVal(res))
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             PhpOptResult.Leave
         }
     }
@@ -645,7 +679,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
         }
         val outcome = try {
             replaceBytes(compiled, rep, subj.encodeToByteArray(), limit)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             return@PhpAstOptFun PhpOptResult.Leave
         }
         if (filterOnly && !outcome.anyMatched) {
@@ -673,7 +708,8 @@ class PcreExtension : PhpExtension(), KphpExtensionProvider, KphpOptimizingExten
         }
         val chunks = try {
             splitBytes(compiled, subj.encodeToByteArray(), limit, flags)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             return@PhpAstOptFun PhpOptResult.Leave
         }
         val map = LinkedHashMap<PhpCompileTimeValue.ArrayKey, PhpCompileTimeValue>(chunks.size)

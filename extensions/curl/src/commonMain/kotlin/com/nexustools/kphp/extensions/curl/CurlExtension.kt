@@ -4,23 +4,30 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.events.KNodeAbortController
 import com.nexustools.knode.loop.KNodeEventLoop
-import com.nexustools.knode.model.KNodeFetchRequestInit
-import com.nexustools.knode.modules.fetch.KNodeFetch
+import com.nexustools.knode.model.KNodeHttpRequestOptions
+import com.nexustools.knode.model.KNodeHttpsRequestOptions
+import com.nexustools.knode.model.KNodeTlsConnectOptions
+import com.nexustools.knode.modules.http.KNodeHttp
+import com.nexustools.knode.modules.https.KNodeHttps
 import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.modules.url.URL
+import com.nexustools.knode.modules.zlib.KNodeZlib
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpParameterMeta
 import com.nexustools.kphp.runtime.PhpValue
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `curl` extension backed by `knode:modules:{fetch,http,https,net,tls,url,zlib}`.
@@ -93,18 +100,43 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -116,13 +148,16 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
-                    is PhpValue.PhpString -> KphpAbiValue.Str(res.asUtf8String())
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    is PhpValue.PhpString -> {
+                        val b = res.asBytes()
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                    }
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -205,8 +240,14 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             val state = CurlHandleState()
             val urlArg = args.getOrNull(0)?.get()
             if (urlArg != null && urlArg !is PhpValue.PhpNull) {
-                state.url = urlArg.toPhpString(ctx)
-                state.options[CURLOPT_URL] = PhpValue.PhpString.fromString(state.url)
+                val rawUrl = urlArg.toPhpString(ctx)
+                if (hasUnsafeControlChars(rawUrl)) {
+                    state.lastErrno = CURLE_URL_MALFORMAT
+                    state.lastError = "URL contains illegal control characters"
+                } else {
+                    state.url = rawUrl
+                    state.options[CURLOPT_URL] = PhpValue.PhpString.fromString(state.url)
+                }
             }
             val obj = PhpValue.PhpObject(handleMeta, ctx)
             obj.nativeData = state
@@ -358,8 +399,9 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
                 }
                 val allPromise = KNodePromise.all(promises)
                 try {
-                    CurlSyncBridge.awaitPromise(allPromise, 60_000L)
-                } catch (_: Throwable) {
+                    KphpAsyncBridge.awaitPromise(allPromise, 60_000L)
+                } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 }
                 mh.runningCount = 0
                 stillRef?.set(PhpValue.PhpInt(0L))
@@ -411,10 +453,32 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
     private fun extractMulti(v: PhpValue?): CurlMultiState? =
         (v as? PhpValue.PhpObject)?.nativeData as? CurlMultiState
 
+    private fun hasUnsafeControlChars(value: String): Boolean =
+        value.any { it == '\r' || it == '\n' || it == '\u0000' }
+
+    private fun isAllowedHttpUrl(url: String): Boolean {
+        if (url.isBlank() || hasUnsafeControlChars(url)) return false
+        return try {
+            val parsed = URL(url)
+            parsed.protocol.equals("http:", ignoreCase = true) ||
+                parsed.protocol.equals("https:", ignoreCase = true)
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+            false
+        }
+    }
+
     private fun applyOption(ctx: PhpContext, state: CurlHandleState, option: Int, value: PhpValue): Boolean {
-        state.options[option] = value
         when (option) {
-            CURLOPT_URL -> state.url = value.toPhpString(ctx)
+            CURLOPT_URL -> {
+                val u = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(u)) {
+                    state.lastErrno = CURLE_URL_MALFORMAT
+                    state.lastError = "URL contains illegal control characters"
+                    return false
+                }
+                state.url = u
+            }
             CURLOPT_RETURNTRANSFER -> state.returnTransfer = value.isTruthy()
             CURLOPT_HEADER -> state.includeHeader = value.isTruthy()
             CURLOPT_NOBODY -> state.nobody = value.isTruthy()
@@ -426,14 +490,22 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
                     else -> value.toPhpBytes()
                 }
             }
-            CURLOPT_CUSTOMREQUEST -> state.customRequest = value.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)
+            CURLOPT_CUSTOMREQUEST -> {
+                val req = value.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx)
+                if (req != null && hasUnsafeControlChars(req)) return false
+                state.customRequest = req
+            }
             CURLOPT_HTTPHEADER -> {
-                state.requestHeaders.clear()
+                val parsed = mutableListOf<String>()
                 if (value is PhpValue.PhpArray) {
                     for (h in value.values()) {
-                        state.requestHeaders.add(h.toPhpString(ctx))
+                        val line = h.toPhpString(ctx)
+                        if (hasUnsafeControlChars(line)) return false
+                        parsed.add(line)
                     }
                 }
+                state.requestHeaders.clear()
+                state.requestHeaders.addAll(parsed)
             }
             CURLOPT_FOLLOWLOCATION -> state.followLocation = value.isTruthy()
             CURLOPT_MAXREDIRS -> state.maxRedirs = value.toPhpInt().toInt().coerceAtLeast(0)
@@ -441,14 +513,42 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             CURLOPT_TIMEOUT_MS -> state.timeoutMs = value.toPhpInt().coerceAtLeast(0L)
             CURLOPT_CONNECTTIMEOUT -> state.connectTimeoutMs = (value.toPhpInt() * 1000L).coerceAtLeast(0L)
             CURLOPT_CONNECTTIMEOUT_MS -> state.connectTimeoutMs = value.toPhpInt().coerceAtLeast(0L)
-            CURLOPT_USERAGENT -> state.userAgent = value.toPhpString(ctx)
-            CURLOPT_REFERER -> state.referer = value.toPhpString(ctx)
-            CURLOPT_COOKIE -> state.cookieHeader = value.toPhpString(ctx)
-            CURLOPT_USERPWD -> state.userPwd = value.toPhpString(ctx)
-            CURLOPT_ENCODING -> state.encoding = value.toPhpString(ctx)
+            CURLOPT_USERAGENT -> {
+                val ua = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(ua)) return false
+                state.userAgent = ua
+            }
+            CURLOPT_REFERER -> {
+                val ref = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(ref)) return false
+                state.referer = ref
+            }
+            CURLOPT_COOKIE -> {
+                val cookie = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(cookie)) return false
+                state.cookieHeader = cookie
+            }
+            CURLOPT_USERPWD -> {
+                val pwd = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(pwd)) return false
+                state.userPwd = pwd
+            }
+            CURLOPT_SSL_VERIFYPEER -> state.sslVerifyPeer = value.isTruthy()
+            CURLOPT_SSL_VERIFYHOST -> {
+                state.sslVerifyHost = when (value) {
+                    is PhpValue.PhpBool -> if (value.value) 2 else 0
+                    else -> value.toPhpInt().toInt()
+                }
+            }
+            CURLOPT_ENCODING -> {
+                val enc = value.toPhpString(ctx)
+                if (hasUnsafeControlChars(enc)) return false
+                state.encoding = enc
+            }
             CURLOPT_HEADERFUNCTION -> state.headerFunction = value
             CURLOPT_WRITEFUNCTION -> state.writeFunction = value
         }
+        state.options[option] = value
         return true
     }
 
@@ -458,9 +558,11 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             state.lastError = "No URL set!"
             return PhpValue.PhpBool.FALSE
         }
+        val outerTimeoutMs = if (state.timeoutMs > 0L) state.timeoutMs + 1_000L else 0L
         val bytes = try {
-            CurlSyncBridge.awaitPromise(executeCurlAsync(ctx, state), state.timeoutMs.coerceAtLeast(1000L))
+            KphpAsyncBridge.awaitPromise(executeCurlAsync(ctx, state), outerTimeoutMs)
         } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
             if (state.lastErrno == CURLE_OK) {
                 state.lastErrno = CURLE_COULDNT_CONNECT
                 state.lastError = t.message ?: "Request failed"
@@ -484,9 +586,9 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
         state.lastError = ""
         state.lastRedirectCount = 0
 
-        if (!state.url.startsWith("http://", ignoreCase = true) && !state.url.startsWith("https://", ignoreCase = true)) {
-            state.lastErrno = CURLE_UNSUPPORTED_PROTOCOL
-            state.lastError = "Unsupported protocol in '${state.url}'"
+        if (!isAllowedHttpUrl(state.url)) {
+            state.lastErrno = if (hasUnsafeControlChars(state.url)) CURLE_URL_MALFORMAT else CURLE_UNSUPPORTED_PROTOCOL
+            state.lastError = "Unsupported or malformed URL '${state.url}'"
             return KNodePromise.resolve(null, loop)
         }
 
@@ -513,80 +615,176 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             redirectsLeft: Int,
             redirectCount: Int
         ): KNodePromise<ByteArray?> {
-            val headersMap = buildRequestHeaders(state, bodyBytes)
-            val bodyBuf = bodyBytes?.let { KNodeBuffer.wrap(it) }
-            val init = KNodeFetchRequestInit(
+            if (!isAllowedHttpUrl(currentUrl)) {
+                state.lastErrno = if (hasUnsafeControlChars(currentUrl)) CURLE_URL_MALFORMAT else CURLE_UNSUPPORTED_PROTOCOL
+                state.lastError = "Unsupported or malformed redirect URL '$currentUrl'"
+                return KNodePromise.resolve(null, loop)
+            }
+            val parsedTarget = URL(currentUrl)
+            val isHttps = parsedTarget.protocol.equals("https:", ignoreCase = true)
+            val targetHost = parsedTarget.hostname.trim('[', ']')
+            val headersMap = buildRequestHeaders(state, bodyBytes, method)
+            val bodyBuf = if (bodyBytes != null && method != "GET" && method != "HEAD") KNodeBuffer.wrap(bodyBytes) else null
+            val httpOpts = KNodeHttpRequestOptions(
                 method = method,
                 headers = headersMap,
-                body = bodyBuf,
-                redirect = "manual",
+                timeoutMs = if (state.timeoutMs > 0L) state.timeoutMs else null,
                 signal = controller.signal
             )
-            return KNodeFetch.fetch(currentUrl, init).thenCompose { resp ->
-                // Collect cookies from Set-Cookie headers
-                for ((hk, hv) in resp.headers.entries()) {
-                    if (hk.equals("set-cookie", ignoreCase = true)) {
-                        val firstPair = hv.substringBefore(';').trim()
-                        val eq = firstPair.indexOf('=')
-                        if (eq > 0) {
-                            state.cookies[firstPair.substring(0, eq).trim()] = firstPair.substring(eq + 1).trim()
-                        }
+            val hopResolvers = KNodePromise.withResolvers<ByteArray?>(loop)
+            var hopSettled = false
+            var responseStarted = false
+            val connectTimer = if (state.connectTimeoutMs > 0L) {
+                loop.setTimeout(state.connectTimeoutMs) {
+                    if (!responseStarted && !hopSettled) {
+                        state.lastErrno = CURLE_OPERATION_TIMEDOUT
+                        state.lastError = "Connection timed out after ${state.connectTimeoutMs} ms"
+                        controller.abort(RuntimeException(state.lastError))
+                    }
+                }.also { it.unref() }
+            } else null
+
+            val req = if (isHttps) {
+                val verifyPeer = state.sslVerifyPeer
+                val verifyHost = state.sslVerifyHost != 0
+                val tlsOpts = KNodeTlsConnectOptions(
+                    port = parsedTarget.port.toIntOrNull() ?: 443,
+                    host = targetHost,
+                    servername = if (verifyHost) targetHost else "",
+                    rejectUnauthorized = verifyPeer,
+                    timeoutMs = state.connectTimeoutMs
+                )
+                KNodeHttps.request(currentUrl, KNodeHttpsRequestOptions(http = httpOpts, tls = tlsOpts))
+            } else {
+                KNodeHttp.request(currentUrl, httpOpts)
+            }
+
+            req.onResponse { incoming ->
+                responseStarted = true
+                connectTimer?.cancel()
+                if (hopSettled) return@onResponse
+
+                val setCookieRaw = incoming.headers["set-cookie"]
+                if (setCookieRaw != null) {
+                    val firstPair = setCookieRaw.substringBefore(';').trim()
+                    val eq = firstPair.indexOf('=')
+                    if (eq > 0) {
+                        state.cookies[firstPair.substring(0, eq).trim()] = firstPair.substring(eq + 1).trim()
                     }
                 }
 
-                val code = resp.status
-                val location = resp.headers.get("location")
+                val code = incoming.statusCode ?: 200
+                val location = incoming.headers["location"]
                 val isRedirect = code in setOf(301, 302, 303, 307, 308) && !location.isNullOrBlank()
                 if (isRedirect && state.followLocation) {
+                    hopSettled = true
+                    incoming.resume()
                     if (redirectsLeft <= 0) {
                         state.lastErrno = CURLE_TOO_MANY_REDIRECTS
                         state.lastError = "Maximum ($redirectCount) redirects followed"
-                        return@thenCompose KNodePromise.resolve<ByteArray?>(null, loop)
+                        hopResolvers.resolve(null)
+                        return@onResponse
                     }
                     val nextUrl = try {
                         URL(location!!, currentUrl).href
-                    } catch (_: Throwable) {
-                        location!!
+                    } catch (t: Throwable) {
+                        if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+                        state.lastErrno = CURLE_URL_MALFORMAT
+                        state.lastError = "Invalid redirect URL '$location'"
+                        hopResolvers.resolve(null)
+                        return@onResponse
+                    }
+                    if (!isAllowedHttpUrl(nextUrl)) {
+                        state.lastErrno = if (hasUnsafeControlChars(nextUrl)) CURLE_URL_MALFORMAT else CURLE_UNSUPPORTED_PROTOCOL
+                        state.lastError = "Blocked redirect to unsupported URL '$nextUrl'"
+                        hopResolvers.resolve(null)
+                        return@onResponse
                     }
                     val nextMethod = if ((code == 301 || code == 302 || code == 303) && method == "POST") "GET" else method
                     val nextBody = if (nextMethod == "GET" || nextMethod == "HEAD") null else bodyBytes
-                    return@thenCompose performHop(nextUrl, nextMethod, nextBody, redirectsLeft - 1, redirectCount + 1)
+                    performHop(nextUrl, nextMethod, nextBody, redirectsLeft - 1, redirectCount + 1).then(
+                        onFulfilled = { resBytes -> hopResolvers.resolve(resBytes) },
+                        onRejected = { err -> hopResolvers.reject(err) }
+                    )
+                    return@onResponse
                 }
 
-                resp.bytes().then { bodyBuffer ->
-                    val bodyOut = if (state.nobody) ByteArray(0) else bodyBuffer.toByteArray()
-                    val statusLine = "HTTP/1.1 $code ${resp.statusText}\r\n"
-                    val hdrBlock = buildString {
-                        append(statusLine)
-                        for ((hk, hv) in resp.headers.entries()) {
-                            append(hk).append(": ").append(hv).append("\r\n")
+                val bodyPromise = if (method == "HEAD") {
+                    incoming.resume()
+                    KNodePromise.resolve(KNodeBuffer.alloc(0), loop)
+                } else {
+                    incoming.readAll()
+                }
+                bodyPromise.then(
+                    onFulfilled = { bodyBuffer ->
+                        if (hopSettled) return@then Unit
+                        hopSettled = true
+                        val rawBytes = if (state.nobody || method == "HEAD") ByteArray(0) else bodyBuffer.toByteArray()
+                        val bodyOut = decodeContentEncoding(rawBytes, incoming.headers["content-encoding"])
+                        val statusLine = "HTTP/1.1 $code ${incoming.statusMessage ?: ""}\r\n"
+                        val hdrBlock = buildString {
+                            append(statusLine)
+                            for ((hk, hv) in incoming.headers) {
+                                append(hk).append(": ").append(hv).append("\r\n")
+                            }
+                            append("\r\n")
                         }
-                        append("\r\n")
-                    }
-                    val hdrBytes = hdrBlock.encodeToByteArray()
+                        val hdrBytes = hdrBlock.encodeToByteArray()
 
-                    state.lastStatusCode = code
-                    state.lastEffectiveUrl = currentUrl
-                    state.lastContentType = resp.headers.get("content-type")
-                    state.lastHeaderSize = hdrBytes.size
-                    state.lastDownloadSize = bodyOut.size.toLong()
-                    state.lastRedirectCount = redirectCount
-                    state.lastTotalTimeSec = (loop.hook.monotonicNanos() - startNanos) / 1_000_000_000.0
+                        state.lastStatusCode = code
+                        state.lastEffectiveUrl = currentUrl
+                        state.lastContentType = incoming.headers["content-type"]
+                        state.lastHeaderSize = hdrBytes.size
+                        state.lastDownloadSize = bodyOut.size.toLong()
+                        state.lastRedirectCount = redirectCount
+                        state.lastTotalTimeSec = (loop.hook.monotonicNanos() - startNanos) / 1_000_000_000.0
 
-                    state.headerFunction?.let { hdrCb ->
-                        val lines = hdrBlock.split("\r\n").filter { it.isNotEmpty() }.map { "$it\r\n" }
-                        for (line in lines) {
-                            ctx.callCallable(hdrCb, listOf(PhpLiteralCell(PhpValue.PhpNull), PhpLiteralCell(PhpValue.PhpString.fromString(line))))
+                        state.headerFunction?.let { hdrCb ->
+                            val lines = hdrBlock.split("\r\n").filter { it.isNotEmpty() }.map { "$it\r\n" }
+                            for (line in lines) {
+                                ctx.callCallable(hdrCb, listOf(PhpLiteralCell(PhpValue.PhpNull), PhpLiteralCell(PhpValue.PhpString.fromString(line))))
+                            }
+                        }
+
+                        state.writeFunction?.let { writeCb ->
+                            ctx.callCallable(writeCb, listOf(PhpLiteralCell(PhpValue.PhpNull), PhpLiteralCell(PhpValue.PhpString.fromBytes(bodyOut))))
+                        }
+
+                        hopResolvers.resolve(if (state.includeHeader) hdrBytes + bodyOut else bodyOut)
+                    },
+                    onRejected = { err ->
+                        if (!hopSettled) {
+                            hopSettled = true
+                            hopResolvers.reject(err)
                         }
                     }
-
-                    state.writeFunction?.let { writeCb ->
-                        ctx.callCallable(writeCb, listOf(PhpLiteralCell(PhpValue.PhpNull), PhpLiteralCell(PhpValue.PhpString.fromBytes(bodyOut))))
-                    }
-
-                    if (state.includeHeader) hdrBytes + bodyOut else bodyOut
+                )
+            }
+            req.onError { err ->
+                connectTimer?.cancel()
+                if (!hopSettled) {
+                    hopSettled = true
+                    hopResolvers.reject(err)
                 }
             }
+            req.onTimeout {
+                connectTimer?.cancel()
+                if (!hopSettled) {
+                    hopSettled = true
+                    state.lastErrno = CURLE_OPERATION_TIMEDOUT
+                    state.lastError = "Operation timed out"
+                    hopResolvers.reject(RuntimeException(state.lastError))
+                }
+            }
+            val endPromise = if (bodyBuf != null && bodyBuf.length > 0) req.end(bodyBuf) else req.end()
+            endPromise.then(onFulfilled = {}, onRejected = { err ->
+                connectTimer?.cancel()
+                if (!hopSettled) {
+                    hopSettled = true
+                    hopResolvers.reject(err)
+                }
+            })
+            return hopResolvers.promise
         }
 
         return performHop(state.url, initialMethod, state.postFields, state.maxRedirs, 0)
@@ -602,7 +800,17 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
             }
     }
 
-    private fun buildRequestHeaders(state: CurlHandleState, bodyBytes: ByteArray?): Map<String, String> {
+    private fun decodeContentEncoding(raw: ByteArray, contentEncoding: String?): ByteArray {
+        if (raw.isEmpty()) return raw
+        return when (contentEncoding?.trim()?.lowercase()) {
+            "gzip", "x-gzip" -> KNodeZlib.gunzipSync(KNodeBuffer.wrap(raw)).toByteArray()
+            "deflate" -> KNodeZlib.inflateSync(KNodeBuffer.wrap(raw)).toByteArray()
+            "br" -> KNodeZlib.brotliDecompressSync(KNodeBuffer.wrap(raw)).toByteArray()
+            else -> raw
+        }
+    }
+
+    private fun buildRequestHeaders(state: CurlHandleState, bodyBytes: ByteArray?, method: String): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         state.userAgent?.let { map["User-Agent"] = it }
         state.referer?.let { map["Referer"] = it }
@@ -618,13 +826,23 @@ class CurlExtension : PhpExtension(), KphpExtensionProvider {
         if (cookieParts.isNotEmpty()) {
             map["Cookie"] = cookieParts.joinToString("; ")
         }
-        if (bodyBytes != null && !state.requestHeaders.any { it.startsWith("content-type:", ignoreCase = true) }) {
-            map["Content-Type"] = "application/x-www-form-urlencoded"
+        if (bodyBytes != null && method != "GET" && method != "HEAD") {
+            if (!state.requestHeaders.any { it.startsWith("content-type:", ignoreCase = true) }) {
+                map["Content-Type"] = "application/x-www-form-urlencoded"
+            }
+            if (!state.requestHeaders.any { it.startsWith("content-length:", ignoreCase = true) }) {
+                map["Content-Length"] = bodyBytes.size.toString()
+            }
         }
         for (rawLine in state.requestHeaders) {
+            if (hasUnsafeControlChars(rawLine)) continue
             val colon = rawLine.indexOf(':')
             if (colon > 0) {
-                map[rawLine.substring(0, colon).trim()] = rawLine.substring(colon + 1).trim()
+                val hdrName = rawLine.substring(0, colon).trim()
+                val hdrVal = rawLine.substring(colon + 1).trim()
+                if (!hasUnsafeControlChars(hdrName) && !hasUnsafeControlChars(hdrVal)) {
+                    map[hdrName] = hdrVal
+                }
             }
         }
         return map

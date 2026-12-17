@@ -9,15 +9,18 @@ import com.nexustools.kphp.abi.KphpAbiValue
 import com.nexustools.kphp.abi.KphpExtensionDescriptor
 import com.nexustools.kphp.abi.KphpExtensionProvider
 import com.nexustools.kphp.abi.KphpExtensionRegistrar
+import com.nexustools.kphp.runtime.KphpAsyncBridge
 import com.nexustools.kphp.runtime.PhpClassMeta
 import com.nexustools.kphp.runtime.PhpContext
 import com.nexustools.kphp.runtime.PhpEngine
 import com.nexustools.kphp.runtime.PhpError
+import com.nexustools.kphp.runtime.PhpExitSignal
 import com.nexustools.kphp.runtime.PhpExtension
 import com.nexustools.kphp.runtime.PhpFunction
 import com.nexustools.kphp.runtime.PhpLiteralCell
 import com.nexustools.kphp.runtime.PhpParameterMeta
 import com.nexustools.kphp.runtime.PhpValue
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PHP `openssl` extension backed by `KNodeCrypto` and `X509CertificateParser`.
@@ -63,18 +66,43 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
             engine.registerExtension(this)
             return
         }
-        val tempEngine = PhpEngine()
-        onInit(tempEngine)
-        val tempCtx = tempEngine.createContext()
+        val initEngine = PhpEngine()
+        try {
+            onInit(initEngine)
+        } finally {
+            initEngine.close()
+        }
         for ((k, v) in constants) {
             when (v) {
+                PhpValue.PhpNull -> registrar.registerConstantNull(k)
+                is PhpValue.PhpBool -> registrar.registerConstantBool(k, v.value)
                 is PhpValue.PhpInt -> registrar.registerConstantInt(k, v.value)
-                is PhpValue.PhpString -> registrar.registerConstantString(k, v.asUtf8String())
+                is PhpValue.PhpFloat -> registrar.registerConstantFloat(k, v.value)
+                is PhpValue.PhpString -> {
+                    val b = v.asBytes()
+                    if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) registrar.registerConstantBytes(k, b)
+                    else registrar.registerConstantString(k, v.asUtf8String())
+                }
                 else -> registrar.registerConstantString(k, v.toPhpString())
             }
         }
+        var fallbackEngine: PhpEngine? = null
+        var fallbackCtx: PhpContext? = null
+        registrar.registerShutdownHook {
+            fallbackCtx?.close()
+            fallbackCtx = null
+            fallbackEngine?.close()
+            fallbackEngine = null
+        }
         for ((_, fn) in functions) {
-            registrar.registerFunction(fn.name, fn.astOptimizer) { _, abiArgs ->
+            registrar.registerFunction(fn.name, fn.astOptimizer) { callCtx, abiArgs ->
+                val activeCtx = (callCtx.runtimeContextHandle as? PhpContext) ?: run {
+                    val eng = fallbackEngine ?: PhpEngine().also {
+                        it.registerExtension(this)
+                        fallbackEngine = it
+                    }
+                    fallbackCtx ?: eng.createContext().also { fallbackCtx = it }
+                }
                 val refs = abiArgs.map { arg ->
                     val pv = when (arg) {
                         KphpAbiValue.Null -> PhpValue.PhpNull
@@ -86,16 +114,16 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                     }
                     PhpLiteralCell(pv)
                 }
-                when (val res = fn.invoke(tempCtx, refs)) {
+                when (val res = fn.invoke(activeCtx, refs)) {
                     PhpValue.PhpNull -> KphpAbiValue.Null
                     is PhpValue.PhpBool -> KphpAbiValue.Bool(res.value)
                     is PhpValue.PhpInt -> KphpAbiValue.IntVal(res.value)
                     is PhpValue.PhpFloat -> KphpAbiValue.FloatVal(res.value)
                     is PhpValue.PhpString -> {
                         val b = res.asBytes()
-                        if (b.any { it == 0.toByte() }) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
+                        if (b.any { it == 0.toByte() } || !KphpAbiValue.isValidUtf8(b)) KphpAbiValue.Bytes(b) else KphpAbiValue.Str(res.asUtf8String())
                     }
-                    else -> KphpAbiValue.Str(res.toPhpString(tempCtx))
+                    else -> KphpAbiValue.Str(res.toPhpString(activeCtx))
                 }
             }
         }
@@ -151,6 +179,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                 if (raw) PhpValue.PhpString.fromBytes(h.digest().toByteArray())
                 else PhpValue.PhpString.fromString(h.digest(KNodeBufferEncoding.HEX))
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 pushError(ctx, t.message ?: "Digest failed")
                 PhpValue.PhpBool.FALSE
             }
@@ -235,6 +264,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                         PhpValue.PhpString.fromString(KNodeBuffer.wrap(out).toString(KNodeBufferEncoding.BASE64))
                     }
                 } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                     pushError(ctx, t.message ?: "openssl_encrypt failed")
                     PhpValue.PhpBool.FALSE
                 }
@@ -259,7 +289,10 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
             val cipherBytes = if ((options and OPENSSL_RAW_DATA) != 0) {
                 rawInput.toPhpBytes()
             } else {
-                KNodeBuffer.from(rawInput.toPhpString(ctx), KNodeBufferEncoding.BASE64).toByteArray()
+                decodeBase64Strict(rawInput.toPhpString(ctx)) ?: run {
+                    pushError(ctx, "Failed to base64 decode the input")
+                    return@PhpFunction PhpValue.PhpBool.FALSE
+                }
             }
             val fittedKey = fitBytes(keyBytes, expectedKeyLen)
             val fittedIv = if (expectedIvLen == 0) ByteArray(0) else fitBytes(ivBytes, expectedIvLen)
@@ -285,6 +318,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                 val p2 = decipher.final().toByteArray()
                 PhpValue.PhpString.fromBytes(p1 + p2)
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 pushError(ctx, t.message ?: "openssl_decrypt failed")
                 PhpValue.PhpBool.FALSE
             }
@@ -297,7 +331,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
             val curve = opts?.get("curve_name")?.takeIf { it !is PhpValue.PhpNull }?.toPhpString(ctx) ?: "prime256v1"
             val knodeType = if (keyType == OPENSSL_KEYTYPE_EC) "ec" else "rsa"
             try {
-                val pair: KNodeCryptoKeyPair = OpensslSyncBridge.awaitPromise(
+                val pair: KNodeCryptoKeyPair = KphpAsyncBridge.awaitPromise(
                     KNodeCrypto.generateKeyPair(
                         knodeType,
                         KNodeKeyPairOptions(
@@ -310,6 +344,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                 obj.nativeData = KeyHolder(pair.privateKeyPem, pair.publicKeyPem, keyType, bits)
                 obj
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 pushError(ctx, t.message ?: "openssl_pkey_new failed")
                 PhpValue.PhpBool.FALSE
             }
@@ -393,6 +428,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                     sigRef?.set(PhpValue.PhpString.fromBytes(sig))
                     PhpValue.PhpBool.TRUE
                 } catch (t: Throwable) {
+                    if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                     pushError(ctx, t.message ?: "openssl_sign failed")
                     PhpValue.PhpBool.FALSE
                 }
@@ -413,6 +449,7 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
                 val ok = KNodeCrypto.verify(algo, KNodeBuffer.wrap(data), pubPem, KNodeBuffer.wrap(sig))
                 PhpValue.PhpInt(if (ok) 1L else 0L)
             } catch (t: Throwable) {
+                if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
                 pushError(ctx, t.message ?: "openssl_verify failed")
                 PhpValue.PhpInt(-1L)
             }
@@ -462,6 +499,37 @@ class OpensslExtension : PhpExtension(), KphpExtensionProvider {
             if (queue.isNullOrEmpty()) PhpValue.PhpBool.FALSE
             else PhpValue.PhpString.fromString(queue.removeAt(0))
         })
+    }
+
+    private fun decodeBase64Strict(raw: String): ByteArray? {
+        if (raw.isEmpty()) return ByteArray(0)
+        val cleaned = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue
+                append(ch)
+            }
+        }
+        if (cleaned.isEmpty()) return ByteArray(0)
+        if (cleaned.length % 4 != 0) return null
+        var seenPad = false
+        var padCount = 0
+        for (ch in cleaned) {
+            if (ch == '=') {
+                seenPad = true
+                padCount++
+                if (padCount > 2) return null
+            } else {
+                if (seenPad) return null
+                val validChar = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '+' || ch == '/'
+                if (!validChar) return null
+            }
+        }
+        return try {
+            KNodeBuffer.from(cleaned, KNodeBufferEncoding.BASE64).toByteArray()
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is Error || t is PhpExitSignal) throw t
+            null
+        }
     }
 
     private fun pushError(ctx: PhpContext, msg: String) {
